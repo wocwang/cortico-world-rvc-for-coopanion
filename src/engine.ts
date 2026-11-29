@@ -55,6 +55,10 @@ export interface EngineOptions {
   /** 高音幻觉保护：默认开；false 时 worker 原样输出（等于 RVC_HIGH_GUARD=0）。 */
   highGuard?: boolean;
   highRescue?: boolean;
+  /** 音高跟踪器：'rmvpe'（默认）/ 'sw2'。 */
+  f0Method?: string;
+  /** 八度一致性对齐：'auto'（默认）/ 'off'。 */
+  octaveAlign?: string;
   log?: Logger;
 }
 
@@ -574,7 +578,9 @@ export class RvcEngine {
         RVC_UVR_MODEL: this.opts.uvrModel ?? '',
         // f0 跟踪器：默认 rmvpe（与训练侧默认一致，标签同源）；
         // RVC_F0_METHOD=sw2 / swift / hy2 / pm 可切换。
-        RVC_F0_METHOD: process.env.RVC_F0_METHOD ?? 'rmvpe',
+        RVC_F0_METHOD: process.env.RVC_F0_METHOD ?? (this.opts.f0Method === 'sw2' ? 'sw2' : 'rmvpe'),
+        // 八度一致性对齐：默认 auto，只在检测到整段八度误判时才动手；RVC_F0_OCTAVE_ALIGN=off 关闭。
+        RVC_F0_OCTAVE_ALIGN: process.env.RVC_F0_OCTAVE_ALIGN ?? (this.opts.octaveAlign === 'off' ? 'off' : 'auto'),
         // 静音门：默认把「本来没人声」的段压成静音（分离残留/气口不再变成嘶声）；RVC_SILENCE_GATE=0 关闭。
         RVC_SILENCE_GATE: process.env.RVC_SILENCE_GATE ?? (this.opts.silenceGate === false ? '0' : '1'),
         // 气声保护：气声/轻声段换回干声，避免模型「编」出低频嗡鸣；RVC_BREATH_GUARD=0 关闭。

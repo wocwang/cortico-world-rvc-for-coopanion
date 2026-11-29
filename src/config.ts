@@ -12,6 +12,12 @@ export type RvcKind = 'clean' | 'cover';
 /** 输出音频格式：wav 无损，mp3 体积小。 */
 export type RvcFormat = 'wav' | 'mp3';
 
+/** 音高跟踪器：rmvpe 与训练标签同源；sw2 用 SwiftF0 打底再叠 pm 八度守卫。 */
+export type RvcF0Method = 'rmvpe' | 'sw2';
+
+/** 八度一致性对齐：auto 只在检测到整段八度误判时按 1 秒窗投票拉回；off 不做。 */
+export type RvcOctaveAlign = 'off' | 'auto';
+
 /** config.json 的 `worlds.rvc` 段。 */
 export interface RvcConfigSection {
   enabled: boolean;
@@ -93,6 +99,10 @@ export interface RvcConfigSection {
   highGuard: boolean;
   /** 高音补救：整段掉八度时降到音域内重唱，再保共振峰升回去；默认开。 */
   highRescue: boolean;
+  /** 音高跟踪器：默认 rmvpe；sw2 需要自己选。改完要重启引擎。 */
+  f0Method: RvcF0Method;
+  /** 八度一致性对齐：默认 auto；改完要重启引擎。 */
+  octaveAlign: RvcOctaveAlign;
   /** 对其他插件开放本机 HTTP 接口：只监听 127.0.0.1。 */
   httpApi: boolean;
   /** HTTP 接口端口；默认 9881。改端口要重挂扩展（重启 World）才生效。 */
@@ -180,6 +190,9 @@ export const RVC_DEFAULTS: RvcConfigSection = {
   breathGuard: true,
   highGuard: true,
   highRescue: true,
+  // 跟踪器默认与训练侧标签同源；八度对齐默认 auto（只在真的整段错八度时才动手）。
+  f0Method: 'rmvpe',
+  octaveAlign: 'auto',
   httpApi: true,
   httpPort: DEFAULT_PORT,
   httpToken: '',
@@ -194,6 +207,10 @@ export const KIND_OPTIONS = `${RVC_ID}:kind`;
 export const FORMAT_OPTIONS = `${RVC_ID}:format`;
 /** 默认音色下拉：选项由 `listVoices` 扫音色目录现算。 */
 export const VOICE_OPTIONS = `${RVC_ID}:voice`;
+/** 音高跟踪器下拉：rmvpe / sw2。 */
+export const F0_OPTIONS = `${RVC_ID}:f0method`;
+/** 八度对齐下拉：auto / off。 */
+export const OCTAVE_OPTIONS = `${RVC_ID}:octave`;
 
 const TEXT = {
   zh: {
@@ -229,6 +246,8 @@ const TEXT = {
     breathGuard: { title: '气声保护（轻声不被改成低音）', description: '遇到气声、轻声、只有气息没有音高的帧，模型会自己「编」出一段低频嗡鸣，听起来像被压低喉咙唱出来。开启后这些帧换回原干声，正常演唱段不动。实测整曲约 4.5% 帧、正常段 0%。改完要重启引擎才生效；也可用 RVC_BREATH_GUARD=0 临时关闭。' },
     highGuard: { title: '高音幻觉保护（凭空多出的高音）', description: '干声里本来没有高音内容时，模型偶尔会自己「唱」出一个高八度的音（1300–1600 Hz 的窄带噪声），听起来像突然尖叫或整句移调。开启后，凡是输出音高比干声（按当前变调折算）高出 5 个半音以上、且本身超过 800 Hz 的帧，换回原干声；正常高音不动。改完要重启引擎才生效；也可用 RVC_HIGH_GUARD=0 临时关闭。' },
     highRescue: { title: '高音补救（整段掉八度时）', description: '模型在超出自己音域的乐句上会整段掉八度或者跑到别的音上。开启后，每次转换完先检查高音段（≥800 Hz）的音高是否对得上干声：错音超过 15% 就自动降 3 个半音重唱一遍，再用 ffmpeg rubberband（formant=preserved）升回去；只有确实变好才替换，否则保留原输出。补救出来的人声气声会重一点，但音高是对的。改完要重启引擎才生效；需要 ffmpeg 带 rubberband，也可用 RVC_HIGH_RESCUE=0 关闭。' },
+    f0Method: { title: '音高跟踪器', description: 'rmvpe 与训练标签同源、最稳；sw2 用 SwiftF0 打底再叠一层 parselmouth 八度守卫，缺基频、气声、高音段更不容易整段掉八度，代价是很小的额外耗时。默认 rmvpe。改完要重启引擎才生效；也可用 RVC_F0_METHOD=sw2 临时切换。' },
+    octaveAlign: { title: '八度一致性对齐', description: '分离器把基频削掉（或气声段没有基频）时，整段人声会被判低八度，听起来像突然变男声。自动模式按 1 秒窗对有声帧做八度投票，只在「相当比例的帧会被移动一个八度」时才动手，真实的高音大跳不会被抹平；关闭则不做。默认自动。改完要重启引擎才生效。' },
   silenceGate: { title: '静音门（去掉嘶声）', description: '按原干声的包络，把本来没人声的段（前奏、间奏、尾音）压成数字静音。RVC 会把分离残留放大 20 dB 以上，听起来就是沙沙声；关掉则原样输出。改完要重启引擎才生效。' },
     codeDir: { title: '推理代码目录', description: 'RVC 源码目录；留空用扩展包自带的 vendor/rvc（只含代码，不含权重）。' },
     assetsDir: { title: '模型资产目录', description: 'hubert_base 与 rmvpe 所在目录；留空为插件数据目录下的 assets。约 587 MB，首次使用在面板里安装，不随包分发。' },
@@ -272,6 +291,8 @@ const TEXT = {
     breathGuard: { title: 'Breath guard (whispers stay whispers)', description: 'On breathy or whispered frames with no clear pitch the model invents a low buzz, which sounds like being sung down an octave. With this on, those frames are replaced by the original dry vocal; normal singing is untouched (about 4.5% of frames in a full song, 0% in sung parts). Takes effect after the engine restarts; RVC_BREATH_GUARD=0 disables it.' },
     highGuard: { title: 'High-note hallucination guard', description: 'When the dry vocal has no high content, the model sometimes sings an octave above it (a narrow 1300-1600 Hz noise band), which sounds like a sudden squeal or a shifted phrase. With this on, frames whose output pitch is more than 5 semitones above the dry pitch (after the current pitch shift) and above 800 Hz are replaced by the original dry vocal; real high notes are untouched. Takes effect after the engine restarts; RVC_HIGH_GUARD=0 disables it.' },
     highRescue: { title: 'High-note rescue (whole-pass octave drop)', description: 'On phrases above its range the model sometimes drops a whole octave or lands on another note. When this is on, every conversion is checked against the dry vocal: if more than 15% of the high frames (>=800 Hz) have the wrong pitch, the take is re-sung 3 semitones lower and shifted back up with ffmpeg rubberband (formant=preserved). The replacement is kept only if it is measurably better. The rescued voice is breathier but in tune. Takes effect after the engine restarts; needs an ffmpeg build with rubberband, and RVC_HIGH_RESCUE=0 disables it.' },
+    f0Method: { title: 'Pitch tracker', description: 'rmvpe matches the training labels and is the steadiest; sw2 runs SwiftF0 as the base and adds a parselmouth octave guard, so missing-fundamental, breathy and high passages are less likely to drop a whole octave, at a small extra cost. Default rmvpe. Takes effect after the engine restarts; RVC_F0_METHOD=sw2 switches it temporarily.' },
+    octaveAlign: { title: 'Octave consistency alignment', description: 'When the separator removes the fundamental (or a breathy passage has none), the whole phrase is tracked an octave low and sounds like a sudden male voice. Auto mode votes per 1-second window over voiced frames and only acts when a substantial share of frames would move by an octave, so real octave jumps in the singing are left alone; off disables it. Default auto. Takes effect after the engine restarts.' },
   silenceGate: { title: 'Silence gate (removes hiss)', description: 'Uses the source envelope to zero out stretches where nobody is singing (intro, interludes, tails). RVC lifts separation residue by 20+ dB, which is heard as hiss; turn it off to keep the raw output. Takes effect after the engine restarts.' },
     codeDir: { title: 'Inference code folder', description: 'RVC source folder; empty uses the bundled vendor/rvc (code only, no weights).' },
     assetsDir: { title: 'Model assets folder', description: 'Where hubert_base and rmvpe live; empty uses assets under the plugin data folder. About 587 MB, installed from the panel on first use; not shipped in the package.' },
@@ -302,6 +323,8 @@ export function configGroups(language: Language): ConfigGroup[] {
           [`${K}.breathGuard`]: { type: 'boolean', title: t.breathGuard.title, description: t.breathGuard.description, 'x-hot': true },
           [`${K}.highGuard`]: { type: 'boolean', title: t.highGuard.title, description: t.highGuard.description, 'x-hot': true },
           [`${K}.highRescue`]: { type: 'boolean', title: t.highRescue.title, description: t.highRescue.description, 'x-hot': true },
+          [`${K}.f0Method`]: { type: 'string', title: t.f0Method.title, description: t.f0Method.description, 'x-options': F0_OPTIONS, 'x-hot': true },
+          [`${K}.octaveAlign`]: { type: 'string', title: t.octaveAlign.title, description: t.octaveAlign.description, 'x-options': OCTAVE_OPTIONS, 'x-hot': true },
         },
       },
     },
@@ -381,4 +404,18 @@ export function formatOptions(language: Language): Array<{ value: RvcFormat; lab
   return language === 'zh'
     ? [{ value: 'wav', label: 'WAV（无损，文件大）' }, { value: 'mp3', label: 'MP3（体积小，方便分享）' }]
     : [{ value: 'wav', label: 'WAV (lossless, large)' }, { value: 'mp3', label: 'MP3 (small, easy to share)' }];
+}
+
+/** 音高跟踪器下拉的选项。 */
+export function f0Options(language: Language): Array<{ value: RvcF0Method; label: string }> {
+  return language === 'zh'
+    ? [{ value: 'rmvpe', label: 'RMVPE（默认，与训练标签同源）' }, { value: 'sw2', label: 'sw2（SwiftF0 + pm 守卫，高音更稳）' }]
+    : [{ value: 'rmvpe', label: 'RMVPE (default, same as training labels)' }, { value: 'sw2', label: 'sw2 (SwiftF0 + pm guard, steadier on high notes)' }];
+}
+
+/** 八度一致性对齐下拉的选项。 */
+export function octaveOptions(language: Language): Array<{ value: RvcOctaveAlign; label: string }> {
+  return language === 'zh'
+    ? [{ value: 'auto', label: '自动（推荐）' }, { value: 'off', label: '关闭' }]
+    : [{ value: 'auto', label: 'Auto (recommended)' }, { value: 'off', label: 'Off' }];
 }

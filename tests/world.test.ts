@@ -9,7 +9,7 @@ import { createSession, readSession, writeSession, type RefineSession } from '..
 import { saveToLibrary } from '../src/library.ts';
 import type { SongPlayer } from '../src/player.ts';
 import type { WavInfo } from '../src/wav.ts';
-import { RvcWorld, isMemoryError } from '../src/world.ts';
+import { RvcWorld, isMemoryError, resolveVoice } from '../src/world.ts';
 import type { BiliClient, BiliPick, SearchHit } from '../src/bili.ts';
 
 const roots: string[] = [];
@@ -151,6 +151,35 @@ async function jobError(invoke: (method: string, args?: unknown[]) => Promise<un
   }
   return '';
 }
+
+describe('默认音色回落', () => {
+  it('配置的音色文件还在就照用，不存在就回落到目录里第一个', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rvc-voice-'));
+    roots.push(dir);
+    expect(resolveVoice(dir, 'missing')).toBe('');
+    writeFileSync(join(dir, 'b.pth'), Buffer.alloc(8));
+    writeFileSync(join(dir, 'a.pth'), Buffer.alloc(8));
+    expect(resolveVoice(dir, 'b')).toBe('b');
+    expect(resolveVoice(dir, 'missing')).toBe('a');
+    expect(resolveVoice(dir, '')).toBe('a');
+  });
+
+  it('World 状态里的默认音色也按实际文件回落', async () => {
+    const { invoke, dataDir } = await makeWorld({ voice: 'mifeng_v3dn2' });
+    mkdirSync(join(dataDir, 'voices'), { recursive: true });
+    writeFileSync(join(dataDir, 'voices', 'a.pth'), pth());
+    const state = (await invoke('state')) as State;
+    expect(state.defaultVoice).toBe('a');
+  });
+
+  it('配置的音色存在时保持配置值', async () => {
+    const { invoke, dataDir } = await makeWorld({ voice: 'a' });
+    mkdirSync(join(dataDir, 'voices'), { recursive: true });
+    writeFileSync(join(dataDir, 'voices', 'a.pth'), pth());
+    const state = (await invoke('state')) as State;
+    expect(state.defaultVoice).toBe('a');
+  });
+});
 
 describe('World 面板数据面', () => {
   it('声明四个面板，配置组交给框架', async () => {

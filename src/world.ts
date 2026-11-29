@@ -103,6 +103,13 @@ export function findRuntimeDir(
   return fallback;
 }
 
+/** 配置里写的音色；文件不在了（删了/改名）就回落到目录里第一个可用音色。 */
+export function resolveVoice(voicesDir: string, configured: string): string {
+  const wanted = configured.trim();
+  if (wanted && existsSync(join(voicesDir, `${wanted}.pth`))) return wanted;
+  return firstVoice(voicesDir);
+}
+
 /** 音色目录里第一个 `.pth`（去掉扩展名）；没有返回空。 */
 export function firstVoice(voicesDir: string): string {
   try {
@@ -383,12 +390,14 @@ export class RvcWorld implements World {
       assetsDir: paths.assetsDir,
       uvrModel: join(paths.uvrDir, UVR_MODEL_FILE),
       scriptPath: WORKER_SCRIPT,
-      voice: this.opts.cfg.voice.trim() || firstVoice(paths.voicesDir),
+      voice: resolveVoice(paths.voicesDir, this.opts.cfg.voice),
       runtimeDir: paths.runtimeDir || undefined,
       silenceGate: this.opts.cfg.silenceGate !== false,
       breathGuard: this.opts.cfg.breathGuard !== false,
       highGuard: this.opts.cfg.highGuard !== false,
       highRescue: this.opts.cfg.highRescue !== false,
+      f0Method: this.opts.cfg.f0Method,
+      octaveAlign: this.opts.cfg.octaveAlign,
       log: this.log ?? undefined,
     });
   }
@@ -2559,9 +2568,10 @@ export class RvcWorld implements World {
     };
   }
 
-  /** 默认音色：配置里写的，没写就是目录里第一个。 */
+  /** 默认音色：配置里写的且文件还在；否则用目录里第一个。 */
   private defaultVoice(voices: ReturnType<typeof listVoices>): string {
-    return this.opts.cfg.voice.trim() || voices[0]?.name || '';
+    const wanted = this.opts.cfg.voice.trim();
+    return voices.some((voice) => voice.name === wanted) ? wanted : voices[0]?.name || '';
   }
 
   /** 面板点「一键安装」：先停引擎，再（缺的话）下共享运行时、建派生 venv、补依赖、下权重，装完自动重拉引擎。 */
