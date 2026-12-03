@@ -167,6 +167,43 @@ describe('B 站候选打分', () => {
     expect(pick.reason).toBe('ambiguous');
     expect(pick.candidates).toHaveLength(2);
   });
+
+  it('每条候选都带 matchLevel 与 warnings，交给模型判断', () => {
+    const pick = pickCandidates([
+      hit('BV0000000001', '起风了 官方MV', { play: 5_000_000 }),
+      hit('BV0000000002', '起风了（翻唱）'),
+      hit('BV0000000003', '起风了 伴奏'),
+      hit('BV0000000004', '起风了 官方MV', { durationSec: 30 }),
+    ], '起风了');
+    const byId = new Map(pick.candidates.map((candidate) => [candidate.bvid, candidate]));
+    expect(byId.get('BV0000000001')?.matchLevel).toBe('suffix');
+    expect(byId.get('BV0000000001')?.warnings).not.toContain('bad-title');
+    expect(byId.get('BV0000000002')?.warnings).toContain('rendition-cover');
+    expect(byId.get('BV0000000003')?.warnings).toContain('bad-title');
+    expect(byId.get('BV0000000004')?.warnings).toContain('short');
+  });
+
+  it('partial 候选带 partial 警告，仍然只给用户看', () => {
+    const pick = pickCandidates([
+      hit('BV0000000001', 'Always Remember Us This Way', { play: 9_000_000 }),
+    ], 'Remember');
+    expect(pick.candidates[0]!.matchLevel).toBe('partial');
+    expect(pick.candidates[0]!.warnings).toContain('partial');
+  });
+
+  it('不同歌手 / 不同演绎的冲突写进第一名的 warnings', () => {
+    const artists = pickCandidates([
+      hit('BV0000000001', '晴天 周杰伦 官方MV', { play: 9_000_000 }),
+      hit('BV0000000002', '晴天 某某某 官方MV', { play: 8_000_000 }),
+    ], '晴天');
+    expect(artists.candidates[0]!.warnings).toContain('artist-conflict');
+
+    const versions = pickCandidates([
+      hit('BV0000000001', '起风了 官方现场版'),
+      hit('BV0000000002', '起风了 官方MV'),
+    ], '起风了');
+    expect(versions.candidates[0]!.warnings).toContain('rendition-conflict');
+  });
 });
 
 describe('B 站下载重试', () => {

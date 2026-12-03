@@ -1032,8 +1032,9 @@ describe('B 站一键翻唱', () => {
     installUvr(dataDir);
     const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
     const out = await tool.handler({ song: '起风了' }, {} as never) as ToolOutcome;
-    expect(out.text).toContain('could not pick');
+    expect(out.text).toContain('Bilibili candidates');
     expect(out.text).toContain('起风了 官方现场版');
+    expect(out.text).toContain('Script hint: ambiguous');
     expect(fetched).toBe(0);
     expect(player.files).toHaveLength(0);
   });
@@ -1050,9 +1051,33 @@ describe('B 站一键翻唱', () => {
     const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
     const out = await tool.handler({ song: '起风了' }, {} as never) as ToolOutcome;
     expect(out.failed).toBeUndefined();
-    expect(out.text).toContain('best match');
+    expect(out.text).toContain('Bilibili candidates');
     expect(out.text).toContain('BV0000000001');
     expect(out.text).toContain('bvid');
+    expect(fetched).toBe(0);
+    expect(player.files).toHaveLength(0);
+  });
+
+  it('只有教程 / 切片类候选时，不把它们交给自动开始', async () => {
+    const player = fakePlayer();
+    let fetched = 0;
+    const bili: BiliClient = {
+      search: async () => [
+        { bvid: 'BV0000000001', title: '起风了 伴奏', author: 'UP', durationSec: 200, play: 1000 },
+        { bvid: 'BV0000000002', title: '起风了 官方MV', author: 'UP', durationSec: 30, play: 1000 },
+      ],
+      fetch: async () => { fetched += 1; throw new Error('不该下载'); },
+    };
+    const { world, dataDir } = await makeWorld({}, () => player, bili);
+    installUvr(dataDir);
+    const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
+    const out = await tool.handler({ song: '起风了' }, {} as never) as ToolOutcome;
+    expect(out.text).toContain('only partial, tutorial');
+    expect(out.text).toContain('do not auto-start');
+    expect(out.text).toContain('bad-title');
+    expect(out.text).toContain('short');
+    const bypass = await tool.handler({ song: '起风了', bvid: 'BV0000000001' }, {} as never) as ToolOutcome;
+    expect(bypass.text).toContain('not safe to auto-start');
     expect(fetched).toBe(0);
     expect(player.files).toHaveLength(0);
   });

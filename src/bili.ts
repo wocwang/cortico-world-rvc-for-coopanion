@@ -49,6 +49,18 @@ export interface SearchHit {
   matchLevel?: SongMatchLevel;
   /** 标题里的歌手 / 团体名（从歌名之后的尾巴里认）；认不出就是空串。 */
   artist?: string;
+  /**
+   * 给模型看的风险标签：partial / bad-title / clickbait / short / missing-qualifier
+   * 是硬风险，不应该自动开始；weak-score / rendition-* / artist-conflict /
+   * rendition-conflict 是提示，由模型结合对话判断。
+   */
+  warnings?: string[];
+}
+
+/** 这些警告的候选不允许桌宠自动开始；其余警告只提示模型结合对话判断。 */
+const BLOCKING_WARNINGS = new Set(['partial', 'bad-title', 'clickbait', 'short', 'missing-qualifier']);
+export function isBlockingWarning(warning: string): boolean {
+  return BLOCKING_WARNINGS.has(warning);
 }
 
 /** 标题里出现就重罚的词：教程、伴奏、合集、直播回放…… */
@@ -61,10 +73,13 @@ const CLICKBAIT_TITLE = /这才是|不是原版|伪原版|盗版|搬运|补档|�
 export type BiliReason = 'ok' | 'no-result' | 'weak-match' | 'partial' | 'version' | 'ambiguous';
 
 export interface BiliPick {
-  /** 是否足够确定：不确定就把候选交给用户选，别硬跑几分钟。 */
+  /**
+   * 面板「一键翻唱」用的脚本建议。桌宠 `rvc_sing` 只把它当提示，
+   * 最终是否开始由模型结合对话和候选上的 `warnings` 判断。
+   */
   confident: boolean;
   reason: BiliReason;
-  /** 按相关度倒序的候选（最多 `limit` 条）。 */
+  /** 按相关度倒序的候选（最多 `limit` 条），每条带 `matchLevel` 与 `warnings`。 */
   candidates: SearchHit[];
 }
 
@@ -300,7 +315,8 @@ export function rankHits(hits: SearchHit[], keyword: string, excludeWords = ''):
 
 /**
  * 选歌：先看有没有「标题/作者含全部关键词」的命中；查询带附加片段时，只把带该片段的
- * 候选放进首选。不确定时 `confident=false`，把候选交给用户；不在这里硬挑。
+ * 候选放进首选。`confident` 只给面板「一键翻唱」用；桌宠 `rvc_sing` 读取每条候选的
+ * `matchLevel` / `warnings`，由模型结合对话决定，不在这里硬挑。
  */
 export function pickCandidates(hits: SearchHit[], keyword: string, limit = 6): BiliPick {
   const ranked = rankHits(hits, keyword);
@@ -312,6 +328,38 @@ export function pickCandidates(hits: SearchHit[], keyword: string, limit = 6): B
   };
   const negatesQualifier = (hit: SearchHit): boolean => qualifiers.some((t) =>
     new RegExp(`(?:不是|并非|非|没有|无)${escapeRe(t)}`).test(norm(hit.title)));
+  /** 给每条候选标风险，并给第一名标“和后面的版本冲突”。 */
+  const annotate = (list: SearchHit[]): SearchHit[] => {
+    const out = list.slice(0, limit).map((hit) => {
+      const level = levelOf(hit);
+      const low = hit.title.toLowerCase();
+      const warnings: string[] = [];
+      if (level === 'partial' || level === 'none') warnings.push('partial');
+      if (BAD_TITLE.test(low)) warnings.push('bad-title');
+      if (CLICKBAIT_TITLE.test(low)) warnings.push('clickbait');
+      if (hit.durationSec > 0 && hit.durationSec < 60) warnings.push('short');
+      if (qualifiers.length > 0 && !hasAll(hit, qualifiers)) warnings.push('missing-qualifier');
+      if (!suffixIntent && isRendition(low) && !GOOD_TITLE.test(low)) {
+        const kinds = renditionKinds(low);
+        warnings.push(kinds ? `rendition-${kinds}` : 'rendition');
+      }
+      const hasFull = fullPhrase !== '' && corpusOf(hit).includes(fullPhrase);
+      if ((hit.score ?? 0) < 8 && !hasFull) warnings.push('weak-score');
+      return { ...hit, warnings: [...new Set(warnings)] };
+    });
+    const topHit = out[0];
+    const secondHit = out[1];
+    if (topHit && secondHit && !BAD_TITLE.test(secondHit.title.toLowerCase())) {
+      const gap = (topHit.score ?? 0) - (secondHit.score ?? 0);
+      const topArtist = topHit.artist ?? artistOf(topHit.title, base, fullPhrase || base);
+      const secondArtist = secondHit.artist ?? artistOf(secondHit.title, base, fullPhrase || base);
+      const extra: string[] = [];
+      if (topArtist && secondArtist && topArtist !== secondArtist) extra.push('artist-conflict');
+      if (gap < 3 && renditionKinds(topHit.title) !== renditionKinds(secondHit.title)) extra.push('rendition-conflict');
+      if (extra.length) topHit.warnings = [...new Set([...(topHit.warnings ?? []), ...extra])];
+    }
+    return out;
+  };
   // 只有歌名级命中（同名，或同名 + 歌手/版本尾巴）才可能是用户点的那首。只是标题里
   // 包含这个词（Remember 之于 Always Remember Us This Way）是另一首歌，绝不自动开跑。
   const matched = ranked.filter((hit) => {
@@ -322,7 +370,7 @@ export function pickCandidates(hits: SearchHit[], keyword: string, limit = 6): B
   if (!matched.length) {
     if (!ranked.length) return { confident: false, reason: 'no-result', candidates: [] };
     const partial = ranked.some((hit) => levelOf(hit) === 'partial' && !negatesQualifier(hit));
-    return { confident: false, reason: partial ? 'partial' : 'weak-match', candidates: ranked.slice(0, limit) };
+    return { confident: false, reason: partial ? 'partial' : 'weak-match', candidates: annotate(ranked) };
   }
   // 附加片段是硬条件：有带片段的候选时，明显不符的候选不进首选。
   const strict = qualifiers.length ? matched.filter((hit) => hasAll(hit, qualifiers)) : matched;
@@ -337,10 +385,10 @@ export function pickCandidates(hits: SearchHit[], keyword: string, limit = 6): B
   const renditionOnly = !suffixIntent && isRendition(low) && !GOOD_TITLE.test(low);
   // 坏词、标题党、明显不是一首歌的时长、点名片段却没带上、只有翻唱/现场标记：都交给用户。
   if (BAD_TITLE.test(low) || CLICKBAIT_TITLE.test(low) || short || missingQualifier || renditionOnly) {
-    return { confident: false, reason: 'version', candidates: pool.slice(0, limit) };
+    return { confident: false, reason: 'version', candidates: annotate(pool) };
   }
   if ((top.score ?? 0) < 8 && !topFull) {
-    return { confident: false, reason: 'weak-match', candidates: pool.slice(0, limit) };
+    return { confident: false, reason: 'weak-match', candidates: annotate(pool) };
   }
   // 同名曲的多个版本：同一录音的不同搬运（原版 / 无损 / Hi-res）可以确定；
   // 不同歌手、或不同演绎（现场 / 翻唱 / remix）要问用户。
@@ -349,13 +397,13 @@ export function pickCandidates(hits: SearchHit[], keyword: string, limit = 6): B
     const topArtist = top.artist ?? artistOf(top.title, base, fullPhrase || base);
     const secondArtist = second.artist ?? artistOf(second.title, base, fullPhrase || base);
     if (topArtist && secondArtist && topArtist !== secondArtist) {
-      return { confident: false, reason: 'ambiguous', candidates: pool.slice(0, limit) };
+      return { confident: false, reason: 'ambiguous', candidates: annotate(pool) };
     }
     if (gap < 3 && renditionKinds(top.title) !== renditionKinds(second.title)) {
-      return { confident: false, reason: 'ambiguous', candidates: pool.slice(0, limit) };
+      return { confident: false, reason: 'ambiguous', candidates: annotate(pool) };
     }
   }
-  return { confident: true, reason: 'ok', candidates: pool.slice(0, limit) };
+  return { confident: true, reason: 'ok', candidates: annotate(pool) };
 }
 
 /** 视频信息 + 音频流地址（dash 里码率最高那轨：分离与变声都吃音质，多几 MB 值得）。 */

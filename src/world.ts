@@ -36,7 +36,7 @@ import {
 } from './library.ts';
 import { FfplayPlayer, type SongPlayer } from './player.ts';
 import { findSongs, pickSong } from './sing.ts';
-import { defaultBiliClient, isBvid, pickCandidates, songTitleFromBili, type BiliClient, type BiliPick, type SearchHit } from './bili.ts';
+import { defaultBiliClient, isBvid, isBlockingWarning, pickCandidates, songTitleFromBili, type BiliClient, type BiliPick, type SearchHit } from './bili.ts';
 import { RVC_TOOL_DECLS } from './tools.ts';
 import { clock } from './wav.ts';
 
@@ -228,6 +228,8 @@ export class RvcWorld implements World {
   private readonly bili: BiliClient;
   /** 点歌代次：再次点歌会自增，旧任务完成后不再抢播放条。 */
   private singGeneration = 0;
+  /** 上一次 B 站搜索的候选；第二次带 bvid 调用时用来拦住 partial/教程/切片等硬风险。 */
+  private lastBiliCandidates: SearchHit[] = [];
   /** 自动一键翻唱是否在跑：再次点歌时据此停引擎、让旧任务尽快结束。 */
   private autoSingBusy = false;
   /** 正在后台准备的歌名；`rvc_status` 和提示词用。 */
@@ -1897,18 +1899,32 @@ export class RvcWorld implements World {
       }
       if (generation !== this.singGeneration) return { text: 'Cancelled: another song was requested.' };
       const decision = pickCandidates(hits, query, 8);
+      this.lastBiliCandidates = decision.candidates;
       if (!decision.candidates.length) {
         return { text: `Bilibili returned no results for "${query}". Try another song name later.` };
       }
-      const best = decision.candidates[0]!;
-      const lines = candidateLines(decision.candidates);
+      // 脚本只过滤硬风险（partial / 教程 / 切片等）；其余候选交给模型结合对话判断。
+      const safe = decision.candidates.filter((hit) =>
+        !(hit.warnings ?? []).some((warning) => isBlockingWarning(warning)));
+      if (!safe.length) {
+        return {
+          text: `Bilibili results for "${query}" are only partial, tutorial, accompaniment, clip or otherwise unsuitable matches, so I did not pick one. Ask the person for the exact song name or a different version.\nCandidates (do not auto-start):\n${candidateLines(decision.candidates)}`,
+        };
+      }
+      const hint = decision.confident ? '' : `\nScript hint: ${decision.reason}; use it as a hint, not a decision.`;
       return {
-        text: decision.confident
-          ? `Bilibili best match for "${query}": ${best.title} — ${best.author || 'unknown'} · ${clock(best.durationSec)} · ${best.bvid}.\nRanked candidates:\n${lines}\nIf the first one is clearly the song the person meant, call rvc_sing again right away with the same song and bvid "${best.bvid}" (you may also pass title) so the cover starts. If it is not clearly right, show 2-4 numbered candidates and ask which one they want.`
-          : `I could not pick a reliable Bilibili version for "${query}" (${decision.reason}). Ask the person which one to use; list the numbered candidates, then call rvc_sing again with bvid set to the chosen BV id:\n${lines}`,
+        text: `Bilibili candidates for "${query}" (ranked, with title-match level and warnings):\n${candidateLines(safe)}${hint}\nDecide from the person's request and the conversation: if one candidate is clearly the song they meant and has no blocking warning (partial, bad-title, clickbait, short, missing-qualifier), call rvc_sing again with that bvid. If several versions or artists could fit, show 2-4 numbered candidates and ask which one. Never auto-start a partial/tutorial/accompaniment/clip candidate.`,
       };
     }
     // 已经选定了具体一条：按 BV 号直接下载，不再重新搜索。
+    // 上一次搜索里标了硬风险的候选（partial / 教程 / 切片等）不允许借 bvid 绕过。
+    const known = this.lastBiliCandidates.find((hit) => hit.bvid === bvid);
+    const blocked = (known?.warnings ?? []).filter((warning) => isBlockingWarning(warning));
+    if (blocked.length) {
+      return {
+        text: `That Bilibili candidate is marked ${blocked.join(', ')}; it is not safe to auto-start. Ask the person for the exact song or a different version.`,
+      };
+    }
     // 生成链路需要引擎：停着就先拉起并等就绪，最多 90 秒；拉不起来把原因直接回给模型。
     const ready = await this.ensureReadyForTool();
     if (!ready.ok) {
@@ -2686,11 +2702,17 @@ export class RvcWorld implements World {
 /** B 站音频上限：一首歌通常 3–8 MB，200 MB 足够挡住异常大的视频。 */
 const MAX_BILI_BYTES = 200 * 1024 * 1024;
 
-/** 给模型看候选：标题 / UP 主 / 时长，够它转述让用户选。 */
+/** 给模型看候选：标题 / UP 主 / 时长 / 匹配级别 / 风险标签。 */
 function candidateLines(candidates: SearchHit[]): string {
   if (!candidates.length) return '(no candidates)';
-  return candidates.slice(0, 8).map((hit, at) =>
-    `${at + 1}. ${hit.title} — ${hit.author || 'unknown'} · ${clock(hit.durationSec)} · ${hit.bvid}`).join('\n');
+  return candidates.slice(0, 8).map((hit, at) => {
+    const flags = [
+      hit.matchLevel ?? 'none',
+      ...(hit.artist ? [`artist:${hit.artist}`] : []),
+      ...(hit.warnings ?? []),
+    ].join(', ');
+    return `${at + 1}. ${hit.title} — ${hit.author || 'unknown'} · ${clock(hit.durationSec)} · ${hit.bvid} [${flags}]`;
+  }).join('\n');
 }
 
 /** 面板回传的候选：只收合法 BV 号，其余忽略。 */
