@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Logger, ToolOutcome, WorldHost } from 'cortico/core/types.ts';
 import { RVC_DEFAULTS, configGroups, idleDelayMs } from '../src/config.ts';
-import { parseRequestToggles, requestTogglePayload } from '../src/engine.ts';
+import { RvcError, parseRequestToggles, requestTogglePayload } from '../src/engine.ts';
+import { RVC_TOOL_DECLS } from '../src/tools.ts';
 import { DERVERB_FILES, MELBAND_FILES, UVR_MODEL_FILE } from '../src/catalog.ts';
 import { createSession, readSession, writeSession, type RefineSession } from '../src/session.ts';
 import { saveToLibrary } from '../src/library.ts';
@@ -174,6 +175,15 @@ async function jobError(invoke: (method: string, args?: unknown[]) => Promise<un
     if (s.job?.phase === 'done') return '';
   }
   return '';
+}
+
+/** 等后台任务把可观察状态写出来（自动翻唱是 fire-and-forget）。 */
+async function waitFor(check: () => boolean, timeoutMs = 800): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 describe('默认音色回落', () => {
@@ -605,6 +615,70 @@ describe('母带 / 音高 / A/B 的数据面', () => {
   });
 });
 
+describe('导出音高：原始检测与编辑曲线分开', () => {
+  it('读取现有基线、缺失才现算；导出另存且不覆盖 out/f0.csv', async () => {
+    const { world, invoke, dataDir } = await makeWorld();
+    const { id, dir } = seedSession(dataDir, { stems: true });
+    mkdirSync(join(dir, 'out'), { recursive: true });
+    let calls = 0;
+    const baselineCsv = 'time,f0\n0.000,110.000\n0.010,120.000\n';
+    // 只替换引擎：导出路径不依赖真实 Python。
+    (world as unknown as { engine: unknown }).engine = {
+      ready: () => true,
+      state: () => ({ detail: '' }),
+      stop: async () => undefined,
+      f0: async ({ output }: { output: string }) => {
+        calls += 1;
+        writeFileSync(output, baselineCsv);
+        return { ms: 1, frames: 2, frameRate: 100, durationSec: 0.02 };
+      },
+    };
+
+    // 没有基线：现算一次，明确回报 generated，并生成本次基线。
+    const first = (await invoke('exportF0', [id])) as {
+      name: string; csv: string; frames: number; savedPath: string; generated?: boolean;
+    };
+    expect(first.generated).toBe(true);
+    expect(first.name).toBe('f0-rmvpe-0.03.csv');
+    expect(first.frames).toBe(2);
+    expect(calls).toBe(1);
+    expect(readFileSync(join(dir, 'out', 'f0.csv'), 'utf8')).toBe(baselineCsv);
+    expect(readFileSync(join(dir, 'out', 'f0-rmvpe-0.03.csv'), 'utf8')).toBe(baselineCsv);
+
+    // 已有基线：只读，不再跑检测；导出副本不覆盖基线内容。
+    writeFileSync(join(dir, 'out', 'f0.csv'), 'time,f0\n0.000,330.000\n');
+    const second = (await invoke('exportF0', [id])) as {
+      csv: string; generated?: boolean; savedPath: string;
+    };
+    expect(second.generated).toBe(false);
+    expect(calls).toBe(1);
+    expect(second.csv).toContain('330.000');
+    expect(readFileSync(join(dir, 'out', 'f0.csv'), 'utf8')).toContain('330.000');
+    expect(readFileSync(second.savedPath, 'utf8')).toContain('330.000');
+
+    // 编辑曲线：没有文件时明确拒绝，存在时原样导出。
+    await expect(invoke('exportF0Edit', [id])).rejects.toThrow('还没有编辑过的曲线');
+    writeFileSync(join(dir, 'out', 'f0-edit.csv'), 'time,f0\n0.000,220.000\n');
+    const edit = (await invoke('exportF0Edit', [id])) as { name: string; csv: string; frames: number };
+    expect(edit.name).toBe('f0-edit.csv');
+    expect(edit.frames).toBe(1);
+    expect(edit.csv).toContain('220.000');
+  });
+});
+
+describe('清唱格式与落盘文件一致', () => {
+  it('按请求格式命名会话里的清唱文件，文案不再写死 WAV', () => {
+    const worldSource = readFileSync(new URL('../src/world.ts', import.meta.url), 'utf8');
+    expect(worldSource).toContain('`out/clean-1.${outFormat}`');
+    expect(worldSource).not.toContain("'out/clean-1.wav'");
+    const textSource = readFileSync(new URL('../src/webui/text.ts', import.meta.url), 'utf8');
+    expect(textSource).not.toContain('清唱固定保存为 WAV');
+    expect(textSource).not.toContain('Clean vocal is always saved as WAV');
+    expect(textSource).toContain('清唱按所选格式保存（WAV 或 MP3）');
+    expect(textSource).toContain('saved in the selected format (WAV or MP3)');
+  });
+});
+
 describe('内存不足识别', () => {
   it('认得 numpy / torch 的内存分配失败，普通报错不算', () => {
     expect(isMemoryError(
@@ -844,7 +918,7 @@ describe('rvc_sing 桌宠点歌', () => {
 
     const ask = await call(world, { song: '雨爱' });
     expect(ask.failed).toBeUndefined();
-    expect(ask.text).toContain('not an exact title');
+    expect(ask.text).toContain("isn't an exact title");
     expect(ask.text).toContain('雨爱 司凤版');
     expect(ask.text).toContain('source "bilibili"');
     expect(player.files).toHaveLength(0);
@@ -871,7 +945,7 @@ describe('rvc_sing 桌宠点歌', () => {
     // 选定候选后才拉起引擎；失败时把原因直接回给模型。
     const out = await call(world, { song: '起风了', bvid: 'BV0000000001' });
     expect(out.failed).toBe(true);
-    expect(out.text).toContain('could not start the RVC engine');
+    expect(out.text).toContain("couldn't start the RVC engine");
     expect(out.text).toContain('Python 解释器不存在');
     expect(fetched).toBe(0);
     expect(((await invoke('state')) as { phase: string }).phase).toBe('error');
@@ -908,7 +982,7 @@ describe('rvc_sing 桌宠点歌', () => {
 
     const out = await call(world, { song: '雨爱', source: 'bilibili' });
     expect(queries).toEqual(['雨爱']);
-    expect(out.text).toContain('no results');
+    expect(out.text).toContain("couldn't find anything");
     expect(player.files).toHaveLength(0);
   });
 });
@@ -930,11 +1004,11 @@ describe('rvc_find / rvc_status / rvc_stop', () => {
     ]);
     const all = await call(world, 'rvc_find');
     expect(all.failed).toBeUndefined();
-    expect(all.text).toContain('Saved songs (3)');
+    expect(all.text).toContain("I've got 3 saved songs:");
     expect(all.text).toContain('起风了 现场版');
 
     const hit = await call(world, 'rvc_find', { query: '起风' });
-    expect(hit.text).toContain('Songs matching "起风" (2)');
+    expect(hit.text).toContain('Here\'s what matches "起风" (2):');
     expect(hit.text).not.toContain('晴天');
 
     const cover = await call(world, 'rvc_find', { query: '起风', kind: 'cover' });
@@ -943,7 +1017,7 @@ describe('rvc_find / rvc_status / rvc_stop', () => {
 
     const none = await call(world, 'rvc_find', { query: '不存在的歌' });
     expect(none.failed).toBeUndefined();
-    expect(none.text).toContain('No saved song matches');
+    expect(none.text).toContain("don't have anything saved that matches");
   });
 
   it('rvc_status 播放中显示歌名，rvc_stop 能停并清空状态', async () => {
@@ -955,7 +1029,7 @@ describe('rvc_find / rvc_status / rvc_stop', () => {
 
     expect(world.envPromptVars()!['rvc.playback']).toContain('currently playing "晴天"');
     const status = await call(world, 'rvc_status');
-    expect(status.text).toContain('Playing "晴天"');
+    expect(status.text).toContain('playing "晴天"');
     expect(status.text).toContain('of 0:13');
 
     const cuts = player.cuts;
@@ -1020,7 +1094,7 @@ describe('rvc_start / rvc_volume', () => {
     await invoke('stop');
     const out = await call(world, 'rvc_start');
     expect(out.failed).toBe(true);
-    expect(out.text).toContain('did not start');
+    expect(out.text).toContain("didn't start");
     expect(out.text).not.toContain('stopped manually');
   });
 });
@@ -1073,7 +1147,7 @@ describe('B 站一键翻唱', () => {
     installUvr(dataDir);
     const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
     const out = await tool.handler({ song: '起风了' }, {} as never) as ToolOutcome;
-    expect(out.text).toContain('Bilibili candidates');
+    expect(out.text).toContain('Bilibili results');
     expect(out.text).toContain('起风了 官方现场版');
     expect(out.text).toContain('Script hint: ambiguous');
     expect(fetched).toBe(0);
@@ -1092,7 +1166,7 @@ describe('B 站一键翻唱', () => {
     const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
     const out = await tool.handler({ song: '起风了' }, {} as never) as ToolOutcome;
     expect(out.failed).toBeUndefined();
-    expect(out.text).toContain('Bilibili candidates');
+    expect(out.text).toContain('Bilibili results');
     expect(out.text).toContain('BV0000000001');
     expect(out.text).toContain('bvid');
     expect(fetched).toBe(0);
@@ -1113,12 +1187,12 @@ describe('B 站一键翻唱', () => {
     installUvr(dataDir);
     const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
     const out = await tool.handler({ song: '起风了' }, {} as never) as ToolOutcome;
-    expect(out.text).toContain('only partial, tutorial');
+    expect(out.text).toContain('is a partial clip, tutorial');
     expect(out.text).toContain('do not auto-start');
-    expect(out.text).toContain('bad-title');
-    expect(out.text).toContain('short');
+    expect(out.text).toContain('clickbait or low quality');
+    expect(out.text).toContain('under a minute');
     const bypass = await tool.handler({ song: '起风了', bvid: 'BV0000000001' }, {} as never) as ToolOutcome;
-    expect(bypass.text).toContain('not safe to auto-start');
+    expect(bypass.text).toContain("isn't safe to auto-start");
     expect(fetched).toBe(0);
     expect(player.files).toHaveLength(0);
   });
@@ -1207,9 +1281,260 @@ describe('B 站一键翻唱', () => {
     const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
     const out = await tool.handler({ song: '晴天', bvid: 'BV0000000001' }, {} as never) as ToolOutcome;
     expect(out.failed).toBe(true);
-    expect(out.text).toContain('could not start the RVC engine');
+    expect(out.text).toContain("couldn't start the RVC engine");
     expect(searches).toBe(0);
     expect(player.files).toHaveLength(0);
+  });
+});
+
+describe('B 站多 P 与单 P 超长', () => {
+  const multiHit = (bvid: string, title: string, durationSec: number): SearchHit => ({
+    bvid, title, author: 'UP主', durationSec, play: 1000,
+  });
+
+  const multiBili = (fetched: { count: number; cid?: number }): BiliClient => ({
+    search: async () => [
+      multiHit('BV0000000001', '起风了 完整版', 7200),
+      multiHit('BV0000000002', '起风了 合集', 7200),
+    ],
+    view: async (bvid) => (bvid === 'BV0000000002'
+      ? {
+        title: '起风了 合集',
+        durationSec: 7200,
+        pages: [
+          { cid: 11, page: 1, part: '起风了 第一版', durationSec: 240 },
+          { cid: 22, page: 2, part: '起风了 第二版（超长）', durationSec: 1000 },
+        ],
+      }
+      : { title: '起风了 完整版', durationSec: 7200, pages: [{ cid: 33, page: 1, part: '起风了 完整版', durationSec: 7200 }] }),
+    fetch: async (_bvid, dest, _max, opts) => {
+      fetched.count += 1;
+      fetched.cid = opts?.cid;
+      writeFileSync(dest, Buffer.alloc(64));
+      return { url: 'https://example.invalid/a', mime: 'audio/mp4', title: '起风了 第一版', author: 'UP', durationSec: 240, bytes: 64 };
+    },
+  });
+
+  it('单 P 超长跳过并报条数，多 P 保留为候选', async () => {
+    const player = fakePlayer();
+    const fetched = { count: 0 as number, cid: undefined as number | undefined };
+    const { world, dataDir } = await makeWorld({}, () => player, multiBili(fetched));
+    installUvr(dataDir);
+    const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
+    const out = await tool.handler({ song: '起风了' }, {} as never) as ToolOutcome;
+    expect(out.text).toContain('I left out 1 result that is too long to use.');
+    expect(out.text).toContain('另有 1 条超长视频，我没有算进来。');
+    expect(out.text).not.toContain('BV0000000001');
+    expect(out.text).toContain('BV0000000002');
+    expect(out.text).toContain('multi-part collection with 2 parts');
+    expect(fetched.count).toBe(0);
+    expect(player.files).toHaveLength(0);
+  });
+
+  it('选定多 P 合集不带 p 时先返回分 P 列表（最多 20 条）', async () => {
+    const player = fakePlayer();
+    const { world, dataDir } = await makeWorld({ autoStart: false }, () => player, multiBili({ count: 0 }));
+    installUvr(dataDir);
+    const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
+    // 先搜一次，把多 P 候选记进 lastBiliCandidates。
+    await tool.handler({ song: '起风了' }, {} as never);
+    const out = await tool.handler({ song: '起风了', bvid: 'BV0000000002' }, {} as never) as ToolOutcome;
+    expect(out.text).toContain('a collection with 2 parts');
+    expect(out.text).toContain('1. "起风了 第一版"');
+    expect(out.text).toContain('2. "起风了 第二版（超长）"');
+    expect(out.text).toContain('cid 22');
+    expect(out.text).toContain('是一个合集');
+    expect(player.files).toHaveLength(0);
+  });
+
+  it('选中的分 P 自己超长时直接拦下，不下载', async () => {
+    const player = fakePlayer();
+    const fetched = { count: 0 as number, cid: undefined as number | undefined };
+    const { world, dataDir } = await makeWorld({ autoStart: false }, () => player, multiBili(fetched));
+    installUvr(dataDir);
+    const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
+    await tool.handler({ song: '起风了' }, {} as never);
+    const out = await tool.handler({ song: '起风了', bvid: 'BV0000000002', p: 2 }, {} as never) as ToolOutcome;
+    expect(out.text).toContain('超过 15 分钟上限');
+    expect(out.text).toContain('所以没有开始');
+    expect(fetched.count).toBe(0);
+    expect(player.files).toHaveLength(0);
+  });
+
+  it('面板 biliSearch 同步跳过单 P 超长并回条数，多 P 带分 P', async () => {
+    const bili: BiliClient = {
+      search: async () => [
+        multiHit('BV0000000001', '晴天 完整版', 7200),
+        multiHit('BV0000000002', '晴天 合集', 7200),
+      ],
+      view: async (bvid) => (bvid === 'BV0000000002'
+        ? {
+          title: '晴天 合集',
+          durationSec: 7200,
+          pages: [
+            { cid: 11, page: 1, part: '晴天 第一版', durationSec: 240 },
+            { cid: 22, page: 2, part: '晴天 第二版', durationSec: 250 },
+          ],
+        }
+        : { title: '晴天 完整版', durationSec: 7200, pages: [{ cid: 33, page: 1, part: '晴天 完整版', durationSec: 7200 }] }),
+      fetch: async () => { throw new Error('不该下载'); },
+    };
+    const { invoke, dataDir } = await makeWorld({}, undefined, bili);
+    installUvr(dataDir);
+    const pick = (await invoke('biliSearch', ['晴天'])) as BiliPick;
+    expect(pick.skippedOverlong).toBe(1);
+    expect(pick.candidates.map((item) => item.bvid)).not.toContain('BV0000000001');
+    const multi = pick.candidates.find((item) => item.bvid === 'BV0000000002')!;
+    expect(multi.partCount).toBe(2);
+    expect(multi.pages?.map((page) => page.part)).toEqual(['晴天 第一版', '晴天 第二版']);
+  });
+});
+
+describe('自动生成失败上报', () => {
+  const call = async (world: RvcWorld, name: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> => {
+    const tool = world.tools().find((item) => item.name === name);
+    expect(tool).toBeTruthy();
+    return await tool!.handler(args, {} as never) as ToolOutcome;
+  };
+
+  const fakeEngine = (cover: (req: { output: string }) => Promise<unknown>) => ({
+    ready: () => true,
+    state: () => ({ phase: 'ready', model: 'daifeiyu', detail: null }),
+    cover,
+    stop: async () => undefined,
+  });
+
+  const withAudio = (): BiliClient => ({
+    search: async () => [],
+    fetch: async (_bvid, dest) => {
+      writeFileSync(dest, Buffer.alloc(64));
+      return { url: 'https://example.invalid/a', mime: 'audio/mp4', title: '起风了', author: 'UP', durationSec: 200, bytes: 64 };
+    },
+  });
+
+  const eventHost = (events: Array<{ text: string }>): Partial<WorldHost> => ({
+    pushEvent: (async (event: { text: string }) => {
+      events.push(event);
+      return event;
+    }) as unknown as WorldHost['pushEvent'],
+  });
+
+  it('分离 / 变声 / 混音失败各上报对应阶段，rvc_status 不再只说 nothing', async () => {
+    const stages = [
+      ['separate', 'vocal separation'],
+      ['convert', 'voice conversion'],
+      ['mix', 'mixdown'],
+    ] as const;
+    for (const [stage, label] of stages) {
+      const player = fakePlayer();
+      const events: Array<{ text: string }> = [];
+      const { world, dataDir } = await makeWorld(
+        { autoStart: false, saveToLibrary: false, keepStems: false },
+        () => player,
+        withAudio(),
+        eventHost(events),
+      );
+      installUvr(dataDir);
+      (world as unknown as { engine: ReturnType<typeof fakeEngine> }).engine = fakeEngine(async () => {
+        throw new RvcError('infer', `${label} blew up`, stage);
+      });
+      const out = await call(world, 'rvc_sing', { song: '起风了', bvid: 'BV0000000001' });
+      expect(out.failed).toBeUndefined();
+      await waitFor(() => events.some((event) => event.text.includes(`failed at ${label}`)));
+      const status = await call(world, 'rvc_status');
+      expect(status.text).toContain(`failed at ${label}`);
+      expect(status.text).toContain('then try again');
+      expect(events.map((event) => event.text).join('\n')).toContain(`failed at ${label}`);
+      expect(world.envPromptVars()!['rvc.playback']).toContain(`failed at ${label}`);
+    }
+  });
+
+  it('下载失败上报 download 阶段', async () => {
+    const player = fakePlayer();
+    const events: Array<{ text: string }> = [];
+    const { world, dataDir } = await makeWorld({ autoStart: false }, () => player, {
+      search: async () => [],
+      fetch: async () => { throw new Error('HTTP 412'); },
+    }, eventHost(events));
+    installUvr(dataDir);
+    (world as unknown as { engine: ReturnType<typeof fakeEngine> }).engine = fakeEngine(async () => {
+      throw new Error('不应走到变声');
+    });
+    const out = await call(world, 'rvc_sing', { song: '起风了', bvid: 'BV0000000001' });
+    expect(out.failed).toBe(true);
+    const status = await call(world, 'rvc_status');
+    expect(status.text).toContain('failed at download/search');
+    expect(status.text).toContain('HTTP 412');
+    expect(events.map((event) => event.text).join('\n')).toContain('failed at download/search');
+  });
+
+  it('成品播放失败上报 playback 阶段', async () => {
+    const player = fakePlayer();
+    let tries = 0;
+    player.playFile = () => {
+      tries += 1;
+      return Promise.reject(new Error('ffplay 打不开输出设备'));
+    };
+    const events: Array<{ text: string }> = [];
+    const { world, dataDir } = await makeWorld(
+      { autoStart: false, saveToLibrary: false, keepStems: false },
+      () => player,
+      withAudio(),
+      eventHost(events),
+    );
+    installUvr(dataDir);
+    (world as unknown as { engine: ReturnType<typeof fakeEngine> }).engine = fakeEngine(async (req) => {
+      writeFileSync(req.output, pcm16Wav(1));
+      return { ms: 1, durationSec: 1, sampleRate: 44100 };
+    });
+    await call(world, 'rvc_sing', { song: '起风了', bvid: 'BV0000000001' });
+    await waitFor(() => events.some((event) => event.text.includes('failed at playback')));
+    const status = await call(world, 'rvc_status');
+    expect(status.text).toContain('failed at playback');
+    expect(status.text).toContain('ffplay 打不开输出设备');
+    expect(tries).toBe(1);
+  });
+
+  it('成功播放或用户主动停止后清掉失败记录', async () => {
+    const player = fakePlayer();
+    const { world, dataDir } = await makeWorld({ autoStart: false }, () => player, {
+      search: async () => [],
+      fetch: async () => { throw new Error('HTTP 412'); },
+    });
+    installUvr(dataDir);
+    (world as unknown as { engine: ReturnType<typeof fakeEngine> }).engine = fakeEngine(async () => {
+      throw new Error('不应走到变声');
+    });
+    await call(world, 'rvc_sing', { song: '起风了', bvid: 'BV0000000001' });
+    expect((await call(world, 'rvc_status')).text).toContain('failed at download/search');
+
+    seedLibrary(dataDir, [{ title: '晴天', kind: 'clean' }]);
+    const play = await call(world, 'rvc_sing', { song: '晴天' });
+    expect(play.text).toContain('Playing');
+    expect((await call(world, 'rvc_status')).text).not.toContain('failed at');
+    expect(world.envPromptVars()!['rvc.playback']).not.toContain('failed at');
+
+    await call(world, 'rvc_stop');
+    expect((await call(world, 'rvc_status')).text).not.toContain('failed at');
+  });
+
+  it('引擎起不来时走现有代码路径也能上报，不需要动宿主', async () => {
+    const player = fakePlayer();
+    const events: Array<{ text: string }> = [];
+    let fetched = 0;
+    const { world, dataDir } = await makeWorld({ autoStart: false }, () => player, {
+      search: async () => [],
+      fetch: async () => { fetched += 1; throw new Error('不应下载'); },
+    }, eventHost(events));
+    installUvr(dataDir);
+    // 不注入假引擎：默认 python 路径不存在，ensureReadyForTool 会真实失败。
+    const out = await call(world, 'rvc_sing', { song: '起风了', bvid: 'BV0000000001' });
+    expect(out.failed).toBe(true);
+    expect(fetched).toBe(0);
+    const status = await call(world, 'rvc_status');
+    expect(status.text).toContain('failed at voice conversion');
+    expect(status.text).toContain('Python 解释器不存在');
+    expect(events.map((event) => event.text).join('\n')).toContain('failed at voice conversion');
   });
 });
 
@@ -1637,5 +1962,401 @@ describe('请求级开关', () => {
     expect(parseRequestToggles({ f0Method: 'pm' })).toEqual({});
     expect(parseRequestToggles({ f0Method: 2 })).toEqual({});
     expect(parseRequestToggles({})).toEqual({});
+  });
+});
+
+describe('rvc_convert 桌宠单文件变声', () => {
+  const call = async (world: RvcWorld, args: Record<string, unknown>): Promise<ToolOutcome> => {
+    const tool = world.tools().find((item) => item.name === 'rvc_convert');
+    expect(tool).toBeTruthy();
+    return await tool!.handler(args, {} as never) as ToolOutcome;
+  };
+
+  /** 音色只按文件名与字节数列出，不需要真的权重内容。 */
+  const seedVoice = (dataDir: string, name: string): void => {
+    const dir = join(dataDir, 'voices');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${name}.pth`), Buffer.alloc(16));
+  };
+
+  const fakeConvertEngine = (opts: {
+    ready?: boolean;
+    phase?: string;
+    detail?: string | null;
+  } = {}) => {
+    const seen: Array<Record<string, unknown>> = [];
+    const engine = {
+      ready: () => opts.ready !== false,
+      state: () => ({ phase: opts.phase ?? 'ready', model: 'daifeiyu', detail: opts.detail ?? null }),
+      convert: async (req: { output: string } & Record<string, unknown>) => {
+        seen.push(req);
+        writeFileSync(req.output, pcm16Wav(1));
+        return { ms: 5, sampleRate: 44100, durationSec: 1 };
+      },
+      separate: async () => { throw new Error('没要求分离时不应调用'); },
+      stop: async () => undefined,
+      queue: () => 0,
+    };
+    return { engine, seen };
+  };
+
+  it('正常转换：复用 convert 链路，另存到 out 并回报实际参数', async () => {
+    const { world, dataDir } = await makeWorld({ autoStart: false }, () => fakePlayer());
+    seedVoice(dataDir, 'daifeiyu');
+    const input = join(dataDir, 'speech.wav');
+    writeFileSync(input, pcm16Wav(2));
+    const { engine, seen } = fakeConvertEngine();
+    (world as unknown as { engine: typeof engine }).engine = engine;
+
+    const out = await call(world, {
+      file: input, voice: 'daifeiyu', pitch: 2, indexRate: 0.5, protect: 0.2, format: 'mp3',
+    });
+    expect(out.failed).toBeUndefined();
+    expect(out.text).toContain('Saved to:');
+    expect(out.text).toContain('the daifeiyu voice');
+    expect(out.text).toContain('I raised the pitch by 2 semitones.');
+    expect(out.text).not.toContain('Index rate');
+    expect(out.text).not.toContain('Protect:');
+    expect(out.text).not.toContain('Format:');
+    expect(out.text).toContain('「speech.wav」已经换成「daifeiyu」的音色');
+    const saved = /Saved to: (.+)/.exec(out.text)![1]!.trim();
+    expect(saved.startsWith(join(dataDir, 'out'))).toBe(true);
+    expect(saved.endsWith('.mp3')).toBe(true);
+    expect(existsSync(saved)).toBe(true);
+    expect(seen[0]).toMatchObject({
+      voice: 'daifeiyu', pitch: 2, indexRate: 0.5, protect: 0.2, format: 'mp3',
+    });
+    expect(String(seen[0]!.input)).toContain(join(dataDir, 'tmp'));
+  });
+
+  it('文件不存在 / 不是音频时回可读错误与下一步', async () => {
+    const { world, dataDir } = await makeWorld({ autoStart: false });
+    const missing = await call(world, { file: join(dataDir, 'nope.wav') });
+    expect(missing.failed).toBe(true);
+    expect(missing.text).toContain("couldn't find that file");
+    expect(missing.text).toContain('找不到这个文件');
+
+    const textFile = join(dataDir, 'notes.txt');
+    writeFileSync(textFile, 'hello');
+    const wrong = await call(world, { file: textFile });
+    expect(wrong.failed).toBe(true);
+    expect(wrong.text).toContain("isn't an audio file");
+    expect(wrong.text).toContain('.wav');
+  });
+
+  it('目录列举：按修改时间倒序、只留音频、最多 10 个并带时长', async () => {
+    const { world, dataDir } = await makeWorld({ autoStart: false });
+    const dir = join(dataDir, 'clips');
+    mkdirSync(dir, { recursive: true });
+    for (let index = 1; index <= 12; index += 1) {
+      const file = join(dir, `f${String(index).padStart(2, '0')}.wav`);
+      writeFileSync(file, pcm16Wav(1));
+      const at = new Date(index * 1_000);
+      utimesSync(file, at, at);
+    }
+    writeFileSync(join(dir, 'notes.txt'), 'skip me');
+    const mp3 = join(dir, 'song.mp3');
+    writeFileSync(mp3, Buffer.alloc(32));
+    const newest = new Date(50_000);
+    utimesSync(mp3, newest, newest);
+
+    const out = await call(world, { file: dir });
+    expect(out.failed).toBeUndefined();
+    expect(out.text).toContain('newest first, up to 10');
+    expect(out.text).toContain('按修改时间倒序，最多 10 个');
+    expect(out.text.indexOf('song.mp3')).toBeLessThan(out.text.indexOf('f12.wav'));
+    expect(out.text.indexOf('f12.wav')).toBeLessThan(out.text.indexOf('f11.wav'));
+    expect(out.text).not.toContain('notes.txt');
+    expect(out.text).not.toContain('f03.wav');
+    expect(out.text).not.toContain('f01.wav');
+    expect(out.text).toContain("plus 3 more I didn't list");
+    expect(out.text).toContain('0:01');
+    expect(out.text).toContain('unknown duration');
+  });
+
+  it('音色不存在时列出可选音色，让模型重选', async () => {
+    const { world, dataDir } = await makeWorld({ autoStart: false });
+    seedVoice(dataDir, 'a');
+    seedVoice(dataDir, 'b');
+    const input = join(dataDir, 'speech.wav');
+    writeFileSync(input, pcm16Wav(1));
+    const out = await call(world, { file: input, voice: 'nope' });
+    expect(out.failed).toBeUndefined();
+    expect(out.text).toContain('The installed voices are a, b');
+    expect(out.text).toContain('没有叫「nope」的音色');
+    expect(out.text).toContain('rvc_convert');
+  });
+
+  it('参数越界夹紧：pitch 到 ±24，indexRate / protect 到 0..1', async () => {
+    const { world, dataDir } = await makeWorld({ autoStart: false });
+    const input = join(dataDir, 'speech.wav');
+    writeFileSync(input, pcm16Wav(1));
+    const { engine, seen } = fakeConvertEngine();
+    (world as unknown as { engine: typeof engine }).engine = engine;
+    const out = await call(world, { file: input, pitch: 99, indexRate: 5, protect: -3 });
+    expect(out.failed).toBeUndefined();
+    expect(seen[0]).toMatchObject({ pitch: 24, indexRate: 1, protect: 0 });
+    expect(out.text).toContain('I raised the pitch by 24 semitones.');
+    expect(out.text).not.toContain('Index rate');
+    expect(out.text).not.toContain('Protect:');
+  });
+
+  it('引擎还在冷启动时回「还在准备」而不是失败', async () => {
+    const { world, dataDir } = await makeWorld({ autoStart: false });
+    const input = join(dataDir, 'speech.wav');
+    writeFileSync(input, pcm16Wav(1));
+    const { engine, seen } = fakeConvertEngine({ ready: false, phase: 'starting' });
+    (world as unknown as { engine: typeof engine }).engine = engine;
+    const out = await call(world, { file: input });
+    expect(out.failed).toBeUndefined();
+    expect(out.text).toContain('still preparing');
+    expect(out.text).toContain('还在准备');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('引擎起不来时给明确原因与下一步', async () => {
+    const { world, dataDir } = await makeWorld({ autoStart: false });
+    const input = join(dataDir, 'speech.wav');
+    writeFileSync(input, pcm16Wav(1));
+    const { engine } = fakeConvertEngine({ ready: false, phase: 'error', detail: 'Python 解释器不存在' });
+    (world as unknown as { engine: typeof engine }).engine = engine;
+    const out = await call(world, { file: input });
+    expect(out.failed).toBe(true);
+    expect(out.text).toContain('Python 解释器不存在');
+    expect(out.text).toContain('Service page');
+  });
+
+  it('工具描述与 describe.json 一致（自描述已重新生成）', () => {
+    const describe = JSON.parse(
+      readFileSync(new URL('../describe.json', import.meta.url), 'utf8'),
+    ) as {
+      tools: Array<{
+        name: string; description: string; parameters: unknown; tags: string[];
+        summary: { zh: string; en: string };
+      }>;
+    };
+    expect(describe.tools.map((tool) => tool.name)).toEqual(RVC_TOOL_DECLS.map((tool) => tool.name));
+    const decl = RVC_TOOL_DECLS.find((tool) => tool.name === 'rvc_convert')!;
+    const entry = describe.tools.find((tool) => tool.name === 'rvc_convert')!;
+    expect(entry.description).toBe(decl.description);
+    expect(entry.parameters).toEqual(decl.parameters);
+    expect(entry.tags).toEqual([...decl.tags]);
+    expect(entry.summary.zh).toContain('音色');
+    expect(entry.summary.en).toContain('mode=cover');
+  });
+});
+
+describe('rvc_convert 翻唱模式与伴奏检测', () => {
+  const call = async (world: RvcWorld, args: Record<string, unknown>): Promise<ToolOutcome> => {
+    const tool = world.tools().find((item) => item.name === 'rvc_convert');
+    expect(tool).toBeTruthy();
+    return await tool!.handler(args, {} as never) as ToolOutcome;
+  };
+
+  const seedVoice = (dataDir: string, name: string): void => {
+    const dir = join(dataDir, 'voices');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${name}.pth`), Buffer.alloc(16));
+  };
+
+  /** 假 cover 引擎：把 worker 的伴奏检测结果按参数回放，用来验证四种组合的接线。 */
+  const fakeCoverEngine = (opts: {
+    noAccompaniment?: boolean;
+    instRmsDb?: number;
+    vocalRmsDb?: number;
+  } = {}) => {
+    const seen: Array<Record<string, unknown>> = [];
+    const engine = {
+      ready: () => true,
+      state: () => ({ phase: 'ready', model: 'daifeiyu', detail: null }),
+      cover: async (req: { output: string } & Record<string, unknown>) => {
+        seen.push(req);
+        writeFileSync(req.output, pcm16Wav(1));
+        return {
+          ms: 7,
+          sampleRate: 44100,
+          durationSec: 1,
+          withBgm: req.withBgm !== false && opts.noAccompaniment !== true,
+          noAccompaniment: opts.noAccompaniment === true,
+          instRmsDb: opts.instRmsDb ?? (opts.noAccompaniment ? -78.2 : -18.5),
+          vocalRmsDb: opts.vocalRmsDb ?? -18.1,
+        };
+      },
+      convert: async () => { throw new Error('cover 链路不应调用 convert'); },
+      separate: async () => { throw new Error('coverFromPanel 直接走 engine.cover'); },
+      stop: async () => undefined,
+      queue: () => 0,
+    };
+    return { engine, seen };
+  };
+
+  const prepare = async (overrides: Partial<typeof RVC_DEFAULTS> = {}) => {
+    const built = await makeWorld({ autoStart: false, keepStems: false, ...overrides });
+    seedVoice(built.dataDir, 'daifeiyu');
+    installUvr(built.dataDir);
+    const input = join(built.dataDir, 'song.wav');
+    writeFileSync(input, pcm16Wav(2));
+    return { ...built, input };
+  };
+
+  it('有伴奏 + kind=cover：走完整翻唱并说明带伴奏', async () => {
+    const { world, dataDir, input } = await prepare();
+    const { engine, seen } = fakeCoverEngine();
+    (world as unknown as { engine: typeof engine }).engine = engine;
+
+    const out = await call(world, { file: input, mode: 'cover', voice: 'daifeiyu' });
+    expect(out.failed).toBeUndefined();
+    expect(seen[0]).toMatchObject({ withBgm: true, detectAccompaniment: true });
+    expect(out.text).toContain('made a cover of');
+    expect(out.text).toContain('I mixed the converted vocals back with the backing track.');
+    expect(out.text).toContain('我把变声后的人声和伴奏混在一起了');
+    const saved = /Saved to: (.+)/.exec(out.text)![1]!.trim();
+    expect(saved.startsWith(join(dataDir, 'out'))).toBe(true);
+    expect(saved).toMatch(/cover-[\d-]+\.wav$/);
+    expect(existsSync(saved)).toBe(true);
+  });
+
+  it('有伴奏 + kind=clean：只输出变声人声并丢弃伴奏', async () => {
+    const { world, dataDir, input } = await prepare();
+    const { engine, seen } = fakeCoverEngine();
+    (world as unknown as { engine: typeof engine }).engine = engine;
+
+    const out = await call(world, { file: input, mode: 'cover', kind: 'clean' });
+    expect(out.failed).toBeUndefined();
+    expect(seen[0]).toMatchObject({ withBgm: false, detectAccompaniment: true });
+    expect(out.text).toContain('I kept only the converted vocals');
+    expect(out.text).toContain('我只保留了变声后的人声');
+    const saved = /Saved to: (.+)/.exec(out.text)![1]!.trim();
+    expect(saved.startsWith(join(dataDir, 'out'))).toBe(true);
+    expect(saved).toMatch(/clean-[\d-]+\.wav$/);
+  });
+
+  it('无伴奏 + kind=cover：跳过混音，只输出人声并说明输入没有伴奏', async () => {
+    const { world, dataDir, input } = await prepare();
+    const { engine } = fakeCoverEngine({ noAccompaniment: true });
+    (world as unknown as { engine: typeof engine }).engine = engine;
+
+    const out = await call(world, { file: input, mode: 'cover', kind: 'cover' });
+    expect(out.failed).toBeUndefined();
+    expect(out.text).toContain("This one didn't have a backing track, so I only did the vocals.");
+    expect(out.text).toContain('这首歌本来就没有伴奏，所以我只做了人声');
+    expect(out.text).not.toContain('dBFS');
+    expect(out.text).not.toContain('RMS');
+    const saved = /Saved to: (.+)/.exec(out.text)![1]!.trim();
+    expect(saved).toMatch(/clean-[\d-]+\.wav$/);
+  });
+
+  it('无伴奏 + kind=clean：只输出人声，路径仍是清唱', async () => {
+    const { world, dataDir, input } = await prepare();
+    const { engine, seen } = fakeCoverEngine({ noAccompaniment: true });
+    (world as unknown as { engine: typeof engine }).engine = engine;
+
+    const out = await call(world, { file: input, mode: 'cover', kind: 'clean' });
+    expect(out.failed).toBeUndefined();
+    expect(seen[0]).toMatchObject({ withBgm: false, detectAccompaniment: true });
+    expect(out.text).toContain('这段音频本来就没有伴奏');
+    const saved = /Saved to: (.+)/.exec(out.text)![1]!.trim();
+    expect(saved).toMatch(/clean-[\d-]+\.wav$/);
+  });
+
+  it('mode 默认 voice，kind 不会把变声变成翻唱', async () => {
+    const { world, dataDir } = await prepare();
+    const input = join(dataDir, 'speech.wav');
+    writeFileSync(input, pcm16Wav(1));
+    const seen: Array<Record<string, unknown>> = [];
+    const engine = {
+      ready: () => true,
+      state: () => ({ phase: 'ready', model: 'daifeiyu', detail: null }),
+      convert: async (req: { output: string } & Record<string, unknown>) => {
+        seen.push(req);
+        writeFileSync(req.output, pcm16Wav(1));
+        return { ms: 5, sampleRate: 44100, durationSec: 1 };
+      },
+      cover: async () => { throw new Error('默认 mode 不应走 cover'); },
+      separate: async () => { throw new Error('默认 mode 不应分离'); },
+      stop: async () => undefined,
+      queue: () => 0,
+    };
+    (world as unknown as { engine: typeof engine }).engine = engine;
+
+    const out = await call(world, { file: input, kind: 'clean' });
+    expect(out.failed).toBeUndefined();
+    expect(seen).toHaveLength(1);
+    expect(out.text).toContain('the daifeiyu voice');
+    expect(out.text).not.toContain('made a cover of');
+  });
+
+  it('cover + separator=off：按输入已是人声处理，不检测也不混音', async () => {
+    const { world, dataDir } = await prepare();
+    const input = join(dataDir, 'dry.wav');
+    writeFileSync(input, pcm16Wav(1));
+    const seen: Array<Record<string, unknown>> = [];
+    const engine = {
+      ready: () => true,
+      state: () => ({ phase: 'ready', model: 'daifeiyu', detail: null }),
+      convert: async (req: { output: string } & Record<string, unknown>) => {
+        seen.push(req);
+        writeFileSync(req.output, pcm16Wav(1));
+        return { ms: 5, sampleRate: 44100, durationSec: 1 };
+      },
+      cover: async () => { throw new Error('separator=off 不应走 cover'); },
+      separate: async () => { throw new Error('separator=off 不应分离'); },
+      stop: async () => undefined,
+      queue: () => 0,
+    };
+    (world as unknown as { engine: typeof engine }).engine = engine;
+
+    const out = await call(world, { file: input, mode: 'cover', separator: 'off' });
+    expect(out.failed).toBeUndefined();
+    expect(seen).toHaveLength(1);
+    expect(out.text).toContain('You said to treat the file as already just vocals');
+    expect(out.text).toContain('没有分离也没有混音');
+  });
+
+  it('cover 模式分离模型缺失时在开跑前提示安装', async () => {
+    const { world, dataDir } = await makeWorld({ autoStart: false, keepStems: false });
+    const input = join(dataDir, 'song.wav');
+    writeFileSync(input, pcm16Wav(1));
+    const { engine, seen } = fakeCoverEngine();
+    (world as unknown as { engine: typeof engine }).engine = engine;
+
+    const out = await call(world, { file: input, mode: 'cover' });
+    expect(out.failed).toBe(true);
+    expect(out.text).toContain('人声分离模型还没安装');
+    expect(out.text).toContain('「服务」页安装');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('cover 超过 30 分钟直接拒绝；清唱放宽到 60 分钟', async () => {
+    const { world, dataDir } = await prepare();
+    const long = join(dataDir, 'long.wav');
+    writeFileSync(long, pcm16Wav(31 * 60));
+    const { engine, seen } = fakeCoverEngine();
+    (world as unknown as { engine: typeof engine }).engine = engine;
+
+    const rejected = await call(world, { file: long, mode: 'cover' });
+    expect(rejected.failed).toBe(true);
+    expect(rejected.text).toContain('over 30 minutes');
+    expect(rejected.text).toContain('超过 30 分钟');
+    expect(seen).toHaveLength(0);
+
+    const clean = await call(world, { file: long, mode: 'cover', kind: 'clean' });
+    expect(clean.failed).toBeUndefined();
+    expect(clean.text).toContain('Heads-up');
+    expect(clean.text).toContain('提示：');
+    expect(seen).toHaveLength(1);
+  });
+
+  it('cover 超过 15 分钟会提示但仍继续', async () => {
+    const { world, dataDir } = await prepare();
+    const input = join(dataDir, 'sixteen.wav');
+    writeFileSync(input, pcm16Wav(16 * 60));
+    const { engine } = fakeCoverEngine();
+    (world as unknown as { engine: typeof engine }).engine = engine;
+
+    const out = await call(world, { file: input, mode: 'cover' });
+    expect(out.failed).toBeUndefined();
+    expect(out.text).toContain('this file is 16 minutes');
+    expect(out.text).toContain('提示：这个文件有 16 分钟');
   });
 });

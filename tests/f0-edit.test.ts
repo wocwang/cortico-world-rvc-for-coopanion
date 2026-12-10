@@ -103,6 +103,6 @@ describe('编辑优先的 f0 合并', () => {
     expect(worker).toContain('if method == "none" and not user_curve:');
     const world = readFileSync(WORLD, 'utf8');
     expect(world).toContain("raw.f0Method === 'none'");
-    expect(world).toContain('当前没有可沿用的曲线，请先编辑或重新追踪音高');
+    expect(world).toContain('还没有编辑过曲线，请先编辑音高或改用其它检测方式');
   });
 });

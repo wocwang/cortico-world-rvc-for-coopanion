@@ -104,7 +104,7 @@ export function pickSong(root: string, query: SingQuery, random: () => number = 
     return {
       issue: {
         code: 'empty',
-        message: 'The cover library is empty. Sing a song in the RVC panel and save it to the cover library first.',
+        message: 'My saved-song library is empty. Save a song in the RVC panel first, then I can sing it.',
       },
     };
   }
@@ -117,7 +117,7 @@ export function pickSong(root: string, query: SingQuery, random: () => number = 
       return {
         issue: {
           code: 'kind-missing',
-          message: `The cover library has no ${kindLabel(kind)} yet; it only has ${other}. Ask the person to save a ${kind === 'clean' ? 'clean' : 'cover'} version in the RVC panel.`,
+          message: `I don't have any ${kindLabel(kind)} saved yet — only ${other}. Ask the person to save a ${kind === 'clean' ? 'clean' : 'cover'} version in the RVC panel.`,
         },
       };
     }
@@ -139,7 +139,7 @@ export function pickSong(root: string, query: SingQuery, random: () => number = 
     return {
       ambiguous: {
         entries: list,
-        message: `"${query.song}" is not an exact title in the library. Close matches: ${names}. Ask the person whether they meant one of these versions. To play one, call rvc_sing again with that exact title as song. If they want the original instead, call rvc_sing again with song "${query.song}" and source "bilibili".`,
+        message: `"${query.song}" isn't an exact title I have saved, but these are close: ${names}. Ask the person whether they meant one of these versions; if so, call rvc_sing again with that exact title. If they wanted the original instead, call rvc_sing again with song "${query.song}" and source "bilibili".`,
       },
     };
   }
@@ -151,7 +151,7 @@ export function pickSong(root: string, query: SingQuery, random: () => number = 
     return {
       issue: {
         code: 'kind-missing',
-        message: `"${query.song}" is saved only as ${other}. Tell the person; only use it if they explicitly ask for that version.`,
+        message: `I only have "${query.song}" saved as ${other}. Tell the person; only use it if they explicitly ask for that version.`,
       },
     };
   }
@@ -161,14 +161,14 @@ export function pickSong(root: string, query: SingQuery, random: () => number = 
     return {
       issue: {
         code: 'kind-missing',
-        message: `"${query.song}" is only close to ${titles(otherClose)}, saved as ${other}. Tell the person; do not silently switch the type.`,
+        message: `"${query.song}" is only close to ${titles(otherClose)}, and that one is saved as ${other}. Tell the person; do not silently switch the type.`,
       },
     };
   }
   return {
     issue: {
       code: 'not-found',
-      message: `No saved song matches "${query.song}". Saved songs: ${titles(all) || '(none)'}.`,
+      message: `I don't have anything saved that matches "${query.song}". Saved songs: ${titles(all) || '(none)'}.`,
     },
   };
 }

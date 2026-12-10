@@ -84,7 +84,7 @@ export interface MultipartBody {
   file: MultipartFile | null;
 }
 
-const AUDIO_EXTENSIONS = ['.wav', '.flac', '.mp3', '.ogg', '.m4a'];
+export const AUDIO_EXTENSIONS = ['.wav', '.flac', '.mp3', '.ogg', '.m4a'];
 
 /**
  * 极简 multipart 解析：只认本轮接口用到的形状（一个 `file` + 若干文本字段）。

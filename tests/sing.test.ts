@@ -78,7 +78,7 @@ describe('rvc_sing 选歌', () => {
     expect(codes(random)).toBe('kind-missing');
     const named = pickSong(root, { song: '起风了' });
     expect(codes(named)).toBe('kind-missing');
-    expect('issue' in named && named.issue.message).toContain('only as cover');
+    expect('issue' in named && named.issue.message).toContain('saved as cover');
   });
 
   it('精确命中优先，不会被更长的相近版本抢走', () => {

@@ -48,12 +48,12 @@ describe('选段重跑的请求级音高跟踪器', () => {
     expect(text).toContain('choose whether this span is pitch-detected again');
   });
 
-  it('没有可沿用的曲线时禁用「沿用现有曲线」并明确提示', () => {
+  it('没有编辑曲线时禁用「沿用已编辑的曲线」并明确提示', () => {
     expect(client).toContain('if (rangeF0None) rangeF0None.disabled = !hasCurve;');
     expect(client).toContain('if (!hasCurve && rangeF0.value === \'none\') rangeF0.value = \'rmvpe\';');
     expect(client).toContain('if (noRetrack && !(editSaved || editDirty))');
     expect(text).toContain('f0TrackerNoCurve');
-    expect(text).toContain('当前没有可沿用的曲线');
+    expect(text).toContain('还没有编辑过曲线');
   });
 
   it('编辑优先：有编辑曲线时不再锁死下拉，改检测器只补未编辑的帧', () => {
@@ -68,6 +68,47 @@ describe('选段重跑的请求级音高跟踪器', () => {
     expect(client).toContain('${forced > 0 ? ` · ${t.rangeForcedKept(forced)}` : \'\'}');
     expect(text).toContain('rangeForcedKept');
     expect(text).toContain('因新检测判为清音而被强制保留');
+  });
+});
+
+describe('导出音高拆成两个入口', () => {
+  it('原始检测与编辑曲线分开命名、分开请求，中英文都能一眼分清', () => {
+    expect(client).toContain("const f0Btn = ui.button(t.exportF0Raw");
+    expect(client).toContain("const f0EditBtn = ui.button(t.exportF0Edit");
+    expect(client).toContain("ctx.invoke<{");
+    expect(client).toContain(">('exportF0', [selectedId])");
+    expect(client).toContain(">('exportF0Edit', [selectedId])");
+    expect(text).toContain("exportF0Raw: '导出原始检测'");
+    expect(text).toContain("exportF0Edit: '导出编辑曲线'");
+    expect(text).toContain("exportF0Raw: 'Export raw detection'");
+    expect(text).toContain("exportF0Edit: 'Export edited curve'");
+    expect(text).toContain("exportF0EditNone: '还没有编辑过的曲线'");
+    expect(text).toContain("exportF0EditNone: 'No edited curve yet'");
+  });
+
+  it('没有编辑过时禁用编辑曲线导出，生成基线时明确提示', () => {
+    expect(client).toContain("f0EditBtn.disabled = busy || !session || !state?.ready || !(editSaved || editDirty);");
+    expect(client).toContain("f0EditBtn.disabled = !(selectedId && state?.ready && state?.job?.phase !== 'working' && hasCurve);");
+    expect(client).toContain("if (!(editSaved || editDirty)) { msg.textContent = t.exportF0EditNone;");
+    expect(client).toContain('r.generated');
+    expect(text).toContain('f0RawGenerated');
+    expect(text).toContain('这次生成了检测基线');
+    expect(text).toContain('Detection baseline generated this time');
+  });
+});
+
+describe('重跑历史入口', () => {
+  it('面板里直接列出重跑历史，不藏在二级折叠菜单里', () => {
+    expect(client).toContain("ui.h('strong', '', t.rangeHistoryTitle)");
+    expect(client).toContain('rangeHistoryList');
+    expect(client).toContain("ctx.invoke('rangeRevertTo', [selectedId, { segmentId, format: mixFormat.value }])");
+    expect(client).toContain('renderRangeHistory(session, state?.job?.phase === \'working\')');
+    expect(text).toContain("rangeHistoryTitle: '重跑历史'");
+    expect(text).toContain("rangeHistoryRevertOne: '还原这条'");
+    expect(text).toContain("rangeHistoryRevertTo: '回到这次之前'");
+    expect(text).toContain("rangeHistoryTitle: 'Re-run history'");
+    expect(text).toContain("rangeHistoryRevertOne: 'Revert this one'");
+    expect(text).toContain("rangeHistoryRevertTo: 'Revert to before this one'");
   });
 });
 
@@ -136,7 +177,7 @@ describe('还原选中段', () => {
   });
 
   it('按钮放在底部按钮行、紧挨「还原」，并有独立的中英文案', () => {
-    expect(client).toContain('rangeActs.append(rerunRangeBtn, rangeRevertBtn, restoreSelBtn, auditionBtn, f0Btn);');
+    expect(client).toContain('rangeActs.append(rerunRangeBtn, rangeRevertBtn, restoreSelBtn, auditionBtn, f0Btn, f0EditBtn);');
     expect(text).toContain("pitchRestoreSelection: '还原选中段'");
     expect(text).toContain("pitchRestoreSelection: 'Restore selection'");
   });

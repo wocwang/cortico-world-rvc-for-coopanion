@@ -110,11 +110,22 @@ interface BiliCandidate {
   matchLevel?: 'exact' | 'suffix' | 'partial' | 'none';
   /** 标题里认出来的歌手，用来区分同名曲。 */
   artist?: string;
+  /** 候选风险标签：partial / bad-title / clickbait / short / missing-qualifier / overlong / multi-part:N 等。 */
+  warnings?: string[];
+  /** 多 P 合集的分 P 数；>1 时候选需要展开选分 P。 */
+  partCount?: number;
+  /** 分 P 列表（最多后端返回的全部；面板只展示前 20 条）。 */
+  pages?: Array<{ cid: number; page: number; part: string; durationSec: number; overlong?: boolean }>;
+  /** 用户选中的分 P 序号（1 起）与 cid，回传给 biliCover 只下载这一 P。 */
+  p?: number;
+  cid?: number;
 }
 interface BiliPickResp {
   confident: boolean;
   reason: string;
   candidates: BiliCandidate[];
+  /** 被判定为单 P 超长、直接跳过的条数。 */
+  skippedOverlong?: number;
   diag?: {
     tier: number;
     keyword: string;
@@ -190,10 +201,13 @@ interface RefineSession {
     start: number;
     end: number;
     revision: number;
+    at: string;
     kind: string;
     params: { pitch: number; indexRate: number; protect: number };
     muted?: boolean;
     backup?: string;
+    reverted?: boolean;
+    revertedAt?: string;
   }>;
   mix: SessionMix;
   outputs: Array<{ format: string; path: string; at: string; kind?: 'cover' | 'clean' }>;
@@ -264,6 +278,19 @@ interface RefineState {
   cleaned?: number;
   freed?: number;
 }
+interface FfmpegState {
+  phase: 'absent' | 'working' | 'ready' | 'error' | 'incomplete';
+  version: string | null;
+  path: string | null;
+  source: 'installed' | 'runtime' | 'path' | null;
+  /** 自装目录这一份从哪个下载源装上的；老版本 World 没有这个字段。 */
+  origin?: 'modelscope' | 'ghfast' | 'gh-proxy' | 'github' | 'other' | null;
+  missing: string[];
+  detail: string | null;
+  done: number;
+  total: number;
+}
+
 interface PanelState {
   phase: 'stopped' | 'starting' | 'ready' | 'error';
   ready: boolean;
@@ -284,6 +311,8 @@ interface PanelState {
   /** 配置里是否选了高质量分离档。 */
   highSeparator: boolean;
   venv: JobState;
+  /** ffmpeg 三件套的检测与一键安装进度；老版本 World 没有这个字段。 */
+  ffmpeg?: FfmpegState;
   uvr: JobState;
   install: JobState;
   voiceCount: number;
@@ -482,6 +511,7 @@ const servicePanel: WebUiPanel = {
     const sheet = ui.section(t.serviceTitle, t.serviceHint);
     const engineRow = row(sheet, ui, t.rowEngine);
     const depsRow = row(sheet, ui, t.rowDeps);
+    const ffmpegRow = row(sheet, ui, t.rowFfmpeg);
     const weightsRow = row(sheet, ui, t.rowWeights);
     const uvrRow = row(sheet, ui, t.rowUvr);
     const melbandRow = row(sheet, ui, t.rowMelband);
@@ -697,7 +727,7 @@ const servicePanel: WebUiPanel = {
         volumeReadout.textContent = String(s.volume);
         syncSliderFill(volumeInput);
       }
-      const busy = s.venv.phase === 'working' || s.install.phase === 'working';
+      const busy = s.venv.phase === 'working' || s.install.phase === 'working' || s.ffmpeg?.phase === 'working';
       // 引擎
       const running = s.phase === 'ready' || s.phase === 'starting';
       setPill(engineRow.pill, t[phaseKey(s.phase)], toneOf(s.phase));
@@ -712,6 +742,38 @@ const servicePanel: WebUiPanel = {
       // 依赖（派生 venv）
       setPill(depsRow.pill, t[phaseKey(s.venv.phase)], toneOf(s.venv.phase));
       depsRow.detail.textContent = s.venv.detail ?? (s.venv.phase === 'ready' ? '' : t.depsAbsent);
+      // ffmpeg：必装项，检测覆盖项目运行时目录与系统 PATH；一键安装会把它一起装好。
+      const ff = s.ffmpeg;
+      const ffSource = ff?.source === 'installed' ? t.ffmpegSourceInstalled
+        : ff?.source === 'runtime' ? t.ffmpegSourceRuntime
+          : ff?.source === 'path' ? t.ffmpegSourcePath : '';
+      // 自装时再标一个下载来源（魔搭优先），复用共享运行时 / PATH 时没有这一项。
+      const ffOrigin = ff?.origin === 'modelscope' ? t.ffmpegOriginModelscope
+        : ff?.origin === 'ghfast' ? t.ffmpegOriginGhfast
+          : ff?.origin === 'gh-proxy' ? t.ffmpegOriginGhProxy
+            : ff?.origin === 'github' ? t.ffmpegOriginGithub
+              : ff?.origin === 'other' ? t.ffmpegOriginOther : '';
+      if (!ff || ff.phase === 'absent') {
+        setPill(ffmpegRow.pill, t.absent, 'off');
+        ffmpegRow.detail.textContent = ff?.detail ?? t.ffmpegAbsentHint;
+      } else if (ff.phase === 'working') {
+        setPill(
+          ffmpegRow.pill,
+          `${t.working} ${ff.total ? `${Math.round((ff.done ?? 0) / ff.total * 100)}%` : ''}`,
+          'warn',
+        );
+        ffmpegRow.detail.textContent = ff.detail ?? `${ui.fmt.bytes(ff.done ?? 0)} / ${ui.fmt.bytes(ff.total)}`;
+      } else if (ff.phase === 'incomplete') {
+        setPill(ffmpegRow.pill, t.incomplete, 'warn');
+        ffmpegRow.detail.textContent = [t.ffmpegMissing(ff.missing), ffSource, ffOrigin, ff.path]
+          .filter(Boolean).join(' · ');
+      } else if (ff.phase === 'error') {
+        setPill(ffmpegRow.pill, t.error, 'bad');
+        ffmpegRow.detail.textContent = ff.detail ?? t.ffmpegAbsentHint;
+      } else {
+        setPill(ffmpegRow.pill, t.ready, 'on');
+        ffmpegRow.detail.textContent = [ff.version, ffSource, ffOrigin, ff.path].filter(Boolean).join(' · ');
+      }
       // 权重
       setPill(
         weightsRow.pill,
@@ -741,7 +803,7 @@ const servicePanel: WebUiPanel = {
         (downloaded) => t.weightLine(downloaded, '195 MB', 'HuggingFace anvuew/karaoke_bs_roformer'));
       renderWeight(dereverbRow, s.dereverb, dereverbActs, dereverbBar,
         (downloaded) => t.weightLine(downloaded, '195 MB', 'ModelScope pymss-project'));
-      const allReady = s.venv.phase === 'ready' && s.install.phase === 'ready';
+      const allReady = s.venv.phase === 'ready' && s.install.phase === 'ready' && s.ffmpeg?.phase === 'ready';
       installBtn.textContent = allReady ? t.install : t.installSize(ui.fmt.bytes(s.install.total ?? 0));
       installBtn.disabled = busy || allReady;
       cancelBtn.hidden = !busy;
@@ -1248,10 +1310,8 @@ const coverPanel: WebUiPanel = {
     const preferredVoice = savedPanelVoice();
     let mixKey = '';
     let settledKey = '';
-    /** 最近一次选段重跑生成的段 id：选段卡片里的「还原」退回到重跑之前的样本。 */
+    /** 最近一次未还原的选段重跑：选段卡片里的「还原」退回到它之前。 */
     let lastRangeSegId = '';
-    /** 已经还原过的段 id：还原保留备份且幂等，但按钮不该一直亮着。 */
-    const revertedRanges = new Set<string>();
     /** 上次生效的翻唱参数与它对应的会话：按钮文案与动作都按这两组的 dirty 决定。 */
     let applied: CoverParams | null = null;
     let appliedSessionId = '';
@@ -1397,9 +1457,12 @@ const coverPanel: WebUiPanel = {
     restoreSelBtn.disabled = true;
     restoreSelBtn.title = t.pitchRestoreNeedSelection;
     const auditionBtn = ui.button(t.rangeAudition, { size: 'sm', onClick: () => void auditionRange() });
-    const f0Btn = ui.button(t.exportF0, { size: 'sm', onClick: () => void exportF0() });
+    const f0Btn = ui.button(t.exportF0Raw, { size: 'sm', onClick: () => void exportF0() });
+    const f0EditBtn = ui.button(t.exportF0Edit, { size: 'sm', onClick: () => void exportF0Edit() });
+    f0EditBtn.disabled = true;
+    f0EditBtn.title = t.exportF0EditNone;
     const rangeActs = ui.actions();
-    rangeActs.append(rerunRangeBtn, rangeRevertBtn, restoreSelBtn, auditionBtn, f0Btn);
+    rangeActs.append(rerunRangeBtn, rangeRevertBtn, restoreSelBtn, auditionBtn, f0Btn, f0EditBtn);
     // 音高体检：曲线与热力条画在同一个波形画布上，下面只列跑调区间。
     const pitchLine = ui.h('div', 'rvc-detail', t.pitchHint);
     const pitchList = ui.h('div', 'rvc-pitch-regions');
@@ -1585,6 +1648,11 @@ const coverPanel: WebUiPanel = {
     const refineDisk = ui.h('div', 'rvc-detail');
     const refineLine = ui.h('div', 'rvc-detail');
     const mixLine = ui.h('div', 'rvc-detail');
+    // 重跑历史：按时间倒序列出每次选段重跑，单条还原或「回到这次之前」。
+    // 放在默认展开的结果编辑卡里，不塞进折叠的二级菜单。
+    const rangeHistoryTitle = ui.h('strong', '', t.rangeHistoryTitle);
+    const rangeHistoryLine = ui.h('div', 'rvc-detail', t.rangeHistoryEmpty);
+    const rangeHistoryList = ui.h('div', 'rvc-segments');
     refineSheet.body.append(
       ui.field(t.session, sessionSelect),
       outputRow,
@@ -1593,6 +1661,9 @@ const coverPanel: WebUiPanel = {
       refineDisk,
       refineLine,
       mixLine,
+      rangeHistoryTitle,
+      rangeHistoryLine,
+      rangeHistoryList,
     );
 
     // 顶部「最近翻唱」：原声/成品、体积、时间、时长、音色，以及继续编辑 / 另存 / 删除与保留策略。
@@ -2107,7 +2178,55 @@ const coverPanel: WebUiPanel = {
         if (cand.matchLevel === 'partial') {
           meta.append(ui.h('div', 'rvc-detail', t.biliPartialTag));
         }
+        if (cand.warnings?.includes('overlong')) {
+          meta.append(ui.h('div', 'rvc-detail bad', t.biliOverlongTag));
+        }
+        const parts = cand.pages ?? [];
+        const multi = (cand.partCount ?? parts.length) > 1;
         const acts = ui.actions();
+        if (multi && parts.length) {
+          // 多 P 合集：不提供整条下载，展开后按分 P 选；超长的分 P 直接禁用。
+          meta.append(ui.h('div', 'rvc-detail', t.biliMultiPartTag(parts.length)));
+          const partBox = ui.h('div', 'rvc-detail');
+          partBox.hidden = true;
+          const toggle = ui.button(t.biliShowParts(parts.length), {
+            size: 'sm',
+            onClick: () => {
+              partBox.hidden = !partBox.hidden;
+              toggle.textContent = partBox.hidden ? t.biliShowParts(parts.length) : t.biliHideParts;
+            },
+          });
+          acts.append(toggle);
+          for (const part of parts.slice(0, 20)) {
+            const partBtn = ui.button(
+              `${part.page}. ${part.part || '—'} · ${ui.fmt.duration(part.durationSec * 1000)}`,
+              {
+                size: 'sm',
+                onClick: () => {
+                  if (part.overlong) return;
+                  const chosen: BiliCandidate = {
+                    ...cand,
+                    title: part.part ? `${cand.title} · ${part.part}` : `${cand.title} · P${part.page}`,
+                    durationSec: part.durationSec,
+                    p: part.page,
+                    cid: part.cid,
+                  };
+                  void runBili([chosen]);
+                },
+              },
+            );
+            if (part.overlong) {
+              partBtn.disabled = true;
+              partBtn.title = t.biliPartOverlongTag;
+            }
+            partBox.append(partBtn);
+          }
+          const rest = parts.length - 20;
+          if (rest > 0) partBox.append(ui.h('div', 'rvc-detail', `…+${rest}`));
+          row.append(head, meta, acts, partBox);
+          biliCandidates.append(row);
+          continue;
+        }
         // 带上后面的候选：用户选的那条失效/412 时还能自动换下一条。
         acts.append(ui.button(t.biliUse, { size: 'sm', onClick: () => void runBili(pick.candidates.slice(index)) }));
         row.append(head, meta, acts);
@@ -2132,13 +2251,15 @@ const coverPanel: WebUiPanel = {
         try {
           const r = await ctx.invoke<BiliPickResp>('biliSearch', [query]);
           if (!r.candidates.length) {
-            biliLine.textContent = t.biliNoResult;
+            const skipped = r.skippedOverlong ? ` ${t.biliSkippedOverlong(r.skippedOverlong)}` : '';
+            biliLine.textContent = `${t.biliNoResult}${skipped}`;
             biliLine.classList.add('bad');
             return;
           }
           // 每次搜索都列候选（按相似度排序），不再自动挑第一条直接跑几分钟。
           const diag = r.diag ? ` ${t.biliDiag({ tier: r.diag.tier, keyword: r.diag.keyword, filtered: r.diag.filtered })}` : '';
-          biliLine.textContent = `${r.confident ? t.biliPickOne : t.biliLowConfidence(r.reason)}${diag}`;
+          const skipped = r.skippedOverlong ? ` ${t.biliSkippedOverlong(r.skippedOverlong)}` : '';
+          biliLine.textContent = `${r.confident ? t.biliPickOne : t.biliLowConfidence(r.reason)}${diag}${skipped}`;
           biliLine.classList.toggle('bad', !r.confident);
           renderBiliCandidates(r);
           biliBtn.disabled = false;
@@ -2729,11 +2850,13 @@ const coverPanel: WebUiPanel = {
       summaries = r.sessions;
       selectedId = session?.id ?? '';
       // 选段重跑留下的 range 段带着「重跑前」备份：把它接到卡片里的「还原」上。
+      // `reverted` 持久在 session.json 里，刷新/重启后仍然知道哪条已经还原过。
       const revertible = (session?.segments ?? []).filter(
-        (item) => item.kind === 'range' && item.backup && !revertedRanges.has(item.id),
+        (item) => item.kind === 'range' && item.backup && item.reverted !== true,
       );
       lastRangeSegId = revertible.length ? revertible[revertible.length - 1].id : '';
       rangeRevertBtn.disabled = !lastRangeSegId || !state?.ready;
+      renderRangeHistory(session, state?.job?.phase === 'working');
       // 先定 selectedId 再刷音源，避免轮询时控件还停在上一个会话。
       bindSource();
       sessionSelect.value = selectedId;
@@ -2857,6 +2980,7 @@ const coverPanel: WebUiPanel = {
       rerunRangeBtn.disabled = busy || !session || !state?.ready;
       auditionBtn.disabled = busy || !session || !state?.ready;
       f0Btn.disabled = busy || !session || !state?.ready;
+      f0EditBtn.disabled = busy || !session || !state?.ready || !(editSaved || editDirty);
       const editDisabled = busy || !session || !state?.ready || !editF0;
       noteSelect.disabled = editDisabled;
       editCenter.input.disabled = editDisabled;
@@ -2926,6 +3050,45 @@ const coverPanel: WebUiPanel = {
       next.disabled = page >= pages - 1;
       acts.append(prev, ui.h('span', 'rvc-detail', label(page + 1, pages, total)), next);
       return acts;
+    }
+
+    /** 重跑历史：按时间倒序；每条可单独还原，也可「回到这次之前」。 */
+    function renderRangeHistory(session: RefineSession | null, busy: boolean): void {
+      const ranges = (session?.segments ?? [])
+        .map((segment, index) => ({ segment, index }))
+        .filter(({ segment }) => segment.kind === 'range')
+        .sort((a, b) => Date.parse(b.segment.at) - Date.parse(a.segment.at) || b.index - a.index);
+      rangeHistoryList.textContent = '';
+      if (!ranges.length) {
+        rangeHistoryLine.textContent = session ? t.rangeHistoryEmpty : t.noSession;
+        return;
+      }
+      rangeHistoryLine.textContent = t.rangeHistoryCount(ranges.length);
+      for (const { segment } of ranges) {
+        const head = ui.h('div', 'rvc-seg-head');
+        head.append(
+          ui.h('strong', '', segment.at ? new Date(segment.at).toLocaleString() : '—'),
+          ui.h('span', '', t.rangeHistorySpan(fmtSeconds(segment.start), fmtSeconds(segment.end))),
+        );
+        const status = ui.h('div', 'rvc-detail', segment.reverted
+          ? t.rangeHistoryReverted
+          : segment.backup ? t.rangeHistoryPending : t.rangeHistoryNoBackup);
+        const one = ui.button(t.rangeHistoryRevertOne, {
+          size: 'sm', onClick: () => void revertRangeEntry(segment.id),
+        });
+        const to = ui.button(t.rangeHistoryRevertTo, {
+          size: 'sm', onClick: () => void revertRangesToEntry(segment.id),
+        });
+        to.title = t.rangeHistoryRevertToHint;
+        const canRestore = Boolean(segment.backup) && !busy && Boolean(state?.ready);
+        one.disabled = !canRestore;
+        to.disabled = !canRestore;
+        const acts = ui.actions();
+        acts.append(one, to);
+        const row = ui.h('div', 'rvc-seg');
+        row.append(head, status, acts);
+        rangeHistoryList.append(row);
+      }
     }
 
     /** 渲染 20 秒段落列表；每页 12 段，每段带独立参数与重做/静音/还原/切分/合并。 */
@@ -3223,6 +3386,9 @@ const coverPanel: WebUiPanel = {
       if (!hasCurve && rangeF0.value === 'none') rangeF0.value = 'rmvpe';
       rangeF0.disabled = false;
       rangeTrackerLine.textContent = hasCurve ? t.f0TrackerCurveHint : t.f0TrackerHint;
+      // 「导出编辑曲线」只在真的编辑过时可用；编辑/还原后立即生效，不等下一次轮询。
+      f0EditBtn.disabled = !(selectedId && state?.ready && state?.job?.phase !== 'working' && hasCurve);
+      f0EditBtn.title = hasCurve ? t.exportF0EditHint : t.exportF0EditNone;
       // 撤回/还原会立即改动脏标记；这里同步还原按钮与保存状态，避免要等下一次轮询。
       const locked = state?.job?.phase === 'working' || !state?.ready || !selectedId || !has;
       editResetBtn.disabled = locked || (!editSaved && !editDirty);
@@ -4304,6 +4470,40 @@ const coverPanel: WebUiPanel = {
     window.addEventListener('resize', onWaveResize);
     ctx.own(disposable(() => { window.removeEventListener('resize', onWaveResize); }));
 
+    /** 重跑历史里单独还原一条：走既有的 segmentRevert（后端按备份逐样本写回）。 */
+    async function revertRangeEntry(segmentId: string): Promise<void> {
+      msg.textContent = '';
+      msg.classList.remove('bad');
+      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
+      if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
+      settledKey = '';
+      mixLine.textContent = '';
+      msg.textContent = t.rangeRevert;
+      try {
+        await ctx.invoke('segmentRevert', [selectedId, { segmentId, format: mixFormat.value }]);
+      } catch (err) {
+        msg.textContent = errText(err);
+        msg.classList.add('bad');
+      }
+    }
+
+    /** 「回到这次之前」：后端按时间倒序依次还原该次及之后的所有重跑。 */
+    async function revertRangesToEntry(segmentId: string): Promise<void> {
+      msg.textContent = '';
+      msg.classList.remove('bad');
+      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
+      if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
+      settledKey = '';
+      mixLine.textContent = '';
+      msg.textContent = t.rangeHistoryRevertingTo;
+      try {
+        await ctx.invoke('rangeRevertTo', [selectedId, { segmentId, format: mixFormat.value }]);
+      } catch (err) {
+        msg.textContent = errText(err);
+        msg.classList.add('bad');
+      }
+    }
+
     /** 还原上一次选段重跑：有备份就逐样本写回，没有就提示先重跑。 */
     async function revertLastRange(): Promise<void> {
       msg.textContent = '';
@@ -4317,7 +4517,7 @@ const coverPanel: WebUiPanel = {
       rangeRevertBtn.disabled = true;
       try {
         await ctx.invoke('segmentRevert', [selectedId, { segmentId: lastRangeSegId, format: mixFormat.value }]);
-        revertedRanges.add(lastRangeSegId);
+        // 还原状态由后端写进 session.json，下一次轮询 / loadRefine 会把它标成「已还原」。
         lastRangeSegId = '';
         msg.textContent = t.rangeRevert;
       } catch (err) {
@@ -4504,7 +4704,10 @@ const coverPanel: WebUiPanel = {
       }
     }
 
-    /** 导出音高曲线：worker 只读分轨跑 RMVPE，CSV 直接给浏览器下载。 */
+    /**
+     * 导出原始检测：读现有基线 `out/f0.csv`（不存在才现算），另存为
+     * `f0-rmvpe-0.03.csv` 交给浏览器；不会覆盖基线。
+     */
     async function exportF0(): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
@@ -4515,19 +4718,60 @@ const coverPanel: WebUiPanel = {
       try {
         const r = await ctx.invoke<{
           name: string; csv: string; frames: number; frameRate: number; durationSec: number; savedPath: string;
+          generated?: boolean;
         }>('exportF0', [selectedId]);
-        const blob = new Blob([r.csv], { type: 'text/csv;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        dl.href = url;
-        dl.download = r.name || 'f0.csv';
-        dl.hidden = false;
-        msg.textContent = t.f0Done(r.frames, r.frameRate, r.savedPath);
+        downloadCsv(r.csv, r.name || 'f0-rmvpe-0.03.csv');
+        msg.textContent = r.generated
+          ? t.f0RawGenerated(r.frames, r.frameRate, r.savedPath)
+          : t.f0RawDone(r.frames, r.frameRate, r.savedPath);
+        ui.toast(msg.textContent);
       } catch (err) {
         msg.textContent = errText(err);
         msg.classList.add('bad');
       } finally {
         f0Btn.disabled = !(state?.ready && selectedId);
       }
+    }
+
+    /** 导出编辑曲线：只导出 `out/f0-edit.csv`；没编辑过时按钮禁用并提示。 */
+    async function exportF0Edit(): Promise<void> {
+      msg.textContent = '';
+      msg.classList.remove('bad');
+      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
+      if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
+      if (!(editSaved || editDirty)) { msg.textContent = t.exportF0EditNone; msg.classList.add('bad'); return; }
+      f0EditBtn.disabled = true;
+      try {
+        // 防抖里还没写盘的编辑先落盘，导出才是用户眼前这条曲线。
+        if (editDirty) {
+          await editSaver.flush();
+          if (editSaver.status === 'failed') {
+            msg.textContent = t.pitchSaveFailedHint;
+            msg.classList.add('bad');
+            return;
+          }
+        }
+        const r = await ctx.invoke<{
+          name: string; csv: string; frames: number; frameRate: number; durationSec: number; savedPath: string;
+        }>('exportF0Edit', [selectedId]);
+        downloadCsv(r.csv, r.name || 'f0-edit.csv');
+        msg.textContent = t.f0EditDone(r.frames, r.frameRate, r.savedPath);
+        ui.toast(msg.textContent);
+      } catch (err) {
+        msg.textContent = errText(err);
+        msg.classList.add('bad');
+      } finally {
+        f0EditBtn.disabled = !(state?.ready && selectedId && (editSaved || editDirty));
+      }
+    }
+
+    /** CSV 内容直接给浏览器下载，不经过临时文件。 */
+    function downloadCsv(csv: string, name: string): void {
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      dl.href = url;
+      dl.download = name;
+      dl.hidden = false;
     }
 
     /** 一键母带：源永远是最新成品，结果另存；处理完由 settle 接音频。 */
