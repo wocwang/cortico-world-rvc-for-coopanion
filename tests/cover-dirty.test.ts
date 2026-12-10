@@ -5,7 +5,8 @@ const base: CoverParams = {
   pitch: 0,
   indexRate: 0.3,
   protect: 0.33,
-  chunk: true,
+  chunkMode: 'silence',
+  autoKey: false,
   voice: 'daifeiyu',
   vocalGainDb: 0,
   instGainDb: 0,
@@ -27,12 +28,29 @@ describe('翻唱按钮的 dirty 判定', () => {
       { pitch: 12 },
       { indexRate: 0.6 },
       { protect: 0.5 },
-      { chunk: false },
+      { chunkMode: 'full' },
+      { autoKey: true },
       { voice: 'xll' },
     ] satisfies Array<Partial<CoverParams>>) {
       expect(coverDirty(with_(patch), base).inference).toBe(true);
       expect(coverDirty(with_(patch), base).mix).toBe(false);
     }
+  });
+
+  it('输出保护 / 高音修复开关只让推理组变脏，省略等价于各自默认', () => {
+    for (const patch of [
+      { breathGuard: false },
+      { highGuard: false },
+      { f0OctaveFix: true },
+      { highRescue: true },
+    ] satisfies Array<Partial<CoverParams>>) {
+      expect(coverDirty(with_(patch), base).inference).toBe(true);
+      expect(coverDirty(with_(patch), base).mix).toBe(false);
+    }
+    // 缺省：气声/高音幻觉保护开，八度修复/高音补救关。
+    expect(coverDirty(with_({
+      breathGuard: true, highGuard: true, f0OctaveFix: false, highRescue: false,
+    }), base)).toEqual({ inference: false, mix: false });
   });
 
   it('增益/淡入淡出/格式只让混音组变脏', () => {
@@ -43,9 +61,22 @@ describe('翻唱按钮的 dirty 判定', () => {
       { fadeOutSec: 2 },
       { format: 'mp3' },
       { withBgm: false },
+      { backGain: 0.6 },
     ] satisfies Array<Partial<CoverParams>>) {
       expect(coverDirty(with_(patch), base)).toEqual({ inference: false, mix: true });
     }
+  });
+
+  it('和声音量默认 0.4：省略与显式 0.4 等价，去混响强度不算混音改动', () => {
+    expect(coverDirty(with_({ backGain: 0.4 }), base)).toEqual({ inference: false, mix: false });
+    expect(coverDirty(with_({ dereverbStrength: 0.9 }), base)).toEqual({ inference: false, mix: false });
+  });
+
+  it('自动定调时禁用的变调数字不参与比较；自动/手动切换才算改动', () => {
+    const auto = with_({ autoKey: true, pitch: 0 });
+    expect(coverDirty(with_({ autoKey: true, pitch: 7 }), auto).inference).toBe(false);
+    expect(coverDirty(with_({ autoKey: false, pitch: 0 }), auto).inference).toBe(true);
+    expect(coverDirty(with_({ autoKey: false, pitch: 7 }), with_({ autoKey: false, pitch: 0 })).inference).toBe(true);
   });
 
   it('BGM 开关只算混音改动；显式 true 与省略等价', () => {

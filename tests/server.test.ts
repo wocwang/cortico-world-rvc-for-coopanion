@@ -161,7 +161,7 @@ describe('RVC 本机接口', () => {
       [form({ pitch: '25' }), 'pitch 越界'],
       [form({ pitch: '1.5' }), 'pitch 非整数'],
       [form({ indexRate: '1.2' }), 'indexRate 越界'],
-      [form({ protect: '0.7' }), 'protect 越界'],
+      [form({ protect: '1.1' }), 'protect 越界'],
       [form({ format: 'flac' }), 'format 不支持'],
       [form({ save: 'yes' }), 'save 非法'],
       [form({ separator: 'uvr5' }), 'uvr5 不可用'],

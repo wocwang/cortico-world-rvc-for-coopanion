@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { PinnedFile } from '../src/catalog.ts';
-import { MELBAND_FILES, UVR_FILES } from '../src/catalog.ts';
+import { ASSET_FILES, KARAOKE_FILES, MELBAND_FILES, UVR_FILES, VOICE_FILES } from '../src/catalog.ts';
 import { FileSetJob } from '../src/install.ts';
 
 const roots: string[] = [];
@@ -145,11 +145,43 @@ describe('文件下载安装', () => {
   });
 
   it('分离权重国内镜像优先，境外源只当兜底', () => {
-    for (const file of [...UVR_FILES, ...MELBAND_FILES]) {
-      expect(file.sources[0]).toContain('hf-mirror.com');
+    for (const file of UVR_FILES) {
+      expect(file.sources[0]).toContain('modelscope.cn');
+      expect(file.sources[1]).toContain('modelscope.cn/api/v1/models/wocwang/rvc-for-coopanion');
+      expect(file.sources.slice(2).some((url) => url.includes('hf-mirror.com'))).toBe(true);
+      expect(file.sources.slice(2).some((url) => url.includes('huggingface.co'))).toBe(true);
+      expect(file.bytes).toBeGreaterThan(0);
+      expect(file.sha256).toMatch(/^[0-9a-f]{64}$/);
+    }
+    for (const file of MELBAND_FILES) {
+      expect(file.sources[0]).toContain('modelscope.cn');
+      expect(file.sources.slice(1).some((url) => url.includes('hf-mirror.com'))).toBe(true);
       expect(file.sources.slice(1).some((url) => url.includes('huggingface.co'))).toBe(true);
       expect(file.bytes).toBeGreaterThan(0);
       expect(file.sha256).toMatch(/^[0-9a-f]{64}$/);
+    }
+    // 拆主唱：上游 anvuew 的 yaml 已改版，必须让 pymss 镜像排在 hf-mirror / 官方 HF 前面。
+    for (const file of KARAOKE_FILES) {
+      expect(file.sources[0]).toContain('modelscope.cn');
+      expect(file.sources[1]).toContain('modelscope.cn/api/v1/models/pymss-project');
+      expect(file.sources.some((url) => url.includes('hf-mirror.com'))).toBe(true);
+      expect(file.bytes).toBeGreaterThan(0);
+      expect(file.sha256).toMatch(/^[0-9a-f]{64}$/);
+    }
+  });
+
+  it('自有魔搭仓库的七项资源前置 resolve + api 两端点', () => {
+    const own = [
+      ...ASSET_FILES,
+      ...UVR_FILES,
+      ...VOICE_FILES.filter((file) => file.path.startsWith('xll.')),
+    ];
+    expect(own).toHaveLength(7);
+    for (const file of own) {
+      expect(file.sources[0]).toContain('/models/wocwang/rvc-for-coopanion/resolve/master/');
+      expect(file.sources[1]).toContain(
+        '/api/v1/models/wocwang/rvc-for-coopanion/repo?Revision=master&FilePath=',
+      );
     }
   });
 });

@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  downloadAudio, extractBvid, isBvid, pickCandidates, rankHits, songTitleFromBili, type SearchHit,
+  downloadAudio, extractBvid, isBvid, junkReason, normalizeBiliQuery, pickCandidates, rankHits,
+  searchBiliWithFallback, songTitleFromBili, titleSimilarity, type BiliClient, type SearchHit,
 } from '../src/bili.ts';
 
 const hit = (bvid: string, title: string, extra: Partial<SearchHit> = {}): SearchHit => ({
@@ -286,5 +287,134 @@ describe('歌名级匹配：标题里只是包含这个词不算翻唱目标', (
     expect(pick.confident).toBe(false);
     expect(pick.reason).toBe('ambiguous');
     expect(pick.candidates.map((item) => item.artist)).toEqual(['周杰伦', '某某某']);
+  });
+});
+
+describe('面板搜索：查询归一化', () => {
+  it('去掉括号、画质、MV、修复等噪音，保留歌名与歌手', () => {
+    const plan = normalizeBiliQuery('【4K修复】周杰伦 - 晴天MV 2160P修复版');
+    expect(plan.full).toBe('4K修复 周杰伦 晴天MV 2160P修复版');
+    expect(plan.clean).toBe('周杰伦 晴天');
+    expect(plan.tiers[0]).toBe(plan.full);
+    expect(plan.tiers).toContain('周杰伦 晴天');
+  });
+
+  it('书名号里的歌名当核心，全角括号与空格也能处理', () => {
+    const plan = normalizeBiliQuery('《起风了》 官方高清MV　完整版 无损');
+    expect(plan.songHint).toBe('起风了');
+    expect(plan.clean).toBe('起风了');
+    expect(plan.tiers).toContain('起风了');
+  });
+
+  it('超长标题按「标题全串 → 歌名 + 歌手 → 歌名」拆成最多 4 级', () => {
+    const plan = normalizeBiliQuery('【无损音质】《起风了》-买辣椒也用券  “起风了，也让我想起了那年夏天”');
+    expect(plan.tiers.length).toBeLessThanOrEqual(4);
+    expect(plan.tiers[0]).toContain('无损音质');
+    expect(plan.tiers).toContain('起风了');
+    expect(new Set(plan.tiers.map((tier) => tier.replace(/\s+/g, '').toLowerCase())).size).toBe(plan.tiers.length);
+  });
+});
+
+describe('面板搜索：相似度重排', () => {
+  it('容忍标点、括号与语序差异', () => {
+    const exact = titleSimilarity('周杰伦 晴天', '【4K修复】周杰伦 - 晴天MV 2160P修复版');
+    const swapped = titleSimilarity('晴天 周杰伦', '周杰伦 - 晴天 MV');
+    const other = titleSimilarity('周杰伦 晴天', '周杰伦 - 稻香 MV');
+    expect(exact).toBeGreaterThan(0.6);
+    expect(swapped).toBeGreaterThan(0.6);
+    expect(other).toBeLessThan(0.5);
+    expect(exact).toBeGreaterThan(other);
+  });
+
+  it('同一首歌的不同版本（现场 / MV）主体相似度接近，供演绎冲突判断', () => {
+    const live = titleSimilarity('起风了', '起风了 官方现场版');
+    const mv = titleSimilarity('起风了', '起风了 官方MV');
+    expect(Math.abs(live - mv)).toBeLessThan(0.1);
+  });
+});
+
+describe('面板搜索：过滤非翻唱素材', () => {
+  const junk = (title: string, extra: Partial<SearchHit> = {}): SearchHit => hit('BV1', title, extra);
+
+  it('直播 / 合集 / 教程 / 器乐 / 切片 / 短视频都过滤', () => {
+    expect(junkReason(junk('起风了 直播回放', { durationSec: 300 }))).toBe('live');
+    expect(junkReason(junk('起风了 合集 20首', { durationSec: 300 }))).toBe('collection');
+    expect(junkReason(junk('起风了 钢琴教学', { durationSec: 300 }))).toBe('tutorial');
+    expect(junkReason(junk('起风了 纯音乐 伴奏', { durationSec: 300 }))).toBe('instrumental');
+    expect(junkReason(junk('起风了 片段', { durationSec: 30 }))).toBe('clip');
+    expect(junkReason(junk('起风了 官方MV', { durationSec: 20 }))).toBe('short');
+  });
+
+  it('带人声的钢琴弹唱不按器乐误杀', () => {
+    expect(junkReason(junk('起风了 钢琴弹唱 翻唱', { durationSec: 240 }))).toBeNull();
+    expect(junkReason(junk('起风了 官方MV', { durationSec: 240, typename: '音乐' }))).toBeNull();
+  });
+});
+
+describe('面板搜索：分级降级与直接 BV', () => {
+  it('输入 BV 号直接解析，不走搜索', async () => {
+    let calls = 0;
+    const client: Pick<BiliClient, 'search'> = {
+      search: async () => { calls += 1; return []; },
+    };
+    const pick = await searchBiliWithFallback(client, 'BV1d4411N7zD');
+    expect(calls).toBe(0);
+    expect(pick.confident).toBe(true);
+    expect(pick.candidates.map((item) => item.bvid)).toEqual(['BV1d4411N7zD']);
+    expect(pick.diag?.tier).toBe(0);
+  });
+
+  it('输入 bilibili 链接直接解析，不走搜索', async () => {
+    let calls = 0;
+    const client: Pick<BiliClient, 'search'> = {
+      search: async () => { calls += 1; return []; },
+    };
+    const pick = await searchBiliWithFallback(client, 'https://www.bilibili.com/video/BV1DJ4m1n75P?p=1');
+    expect(calls).toBe(0);
+    expect(pick.candidates[0]?.bvid).toBe('BV1DJ4m1n75P');
+    expect(pick.diag?.tier).toBe(0);
+  });
+
+  it('标题全串搜不到时逐级缩词；记录命中的级别与关键词', async () => {
+    const seen: string[] = [];
+    const client: Pick<BiliClient, 'search'> = {
+      search: async (keyword) => {
+        seen.push(keyword);
+        if (keyword === '起风了 买辣椒也用券') return [hit('BV0000000001', '【无损】起风了 买辣椒也用券')];
+        return [];
+      },
+    };
+    const pick = await searchBiliWithFallback(client, '起风了 买辣椒也用券 官方MV');
+    expect(seen).toEqual(['起风了 买辣椒也用券 官方MV', '起风了 买辣椒也用券']);
+    expect(pick.confident).toBe(true);
+    expect(pick.candidates[0]?.bvid).toBe('BV0000000001');
+    expect(pick.diag?.tier).toBe(2);
+    expect(pick.diag?.keyword).toBe('起风了 买辣椒也用券');
+    expect(pick.diag?.attempts.map((item) => item.relevant)).toEqual([0, 1]);
+  });
+
+  it('相似度重排把目标排到播放量更高的无关视频前面，并统计过滤条数', async () => {
+    const client: Pick<BiliClient, 'search'> = {
+      search: async () => [
+        hit('BV0LIVE', '晴天 直播回放', { durationSec: 300 }),
+        hit('BV0CLIP', '晴天 片段', { durationSec: 30 }),
+        hit('BV0HOT', '周杰伦 稻香 官方MV', { play: 9_000_000 }),
+        hit('BV0TARGET', '晴天 周杰伦 官方MV', { play: 1000 }),
+      ],
+    };
+    const pick = await searchBiliWithFallback(client, '晴天 周杰伦');
+    expect(pick.candidates[0]?.bvid).toBe('BV0TARGET');
+    expect(pick.confident).toBe(true);
+    expect(pick.diag?.filtered).toBe(2);
+    expect(pick.diag?.filteredReasons).toMatchObject({ live: 1, clip: 1 });
+  });
+
+  it('全都不相关时不误报命中', async () => {
+    const client: Pick<BiliClient, 'search'> = {
+      search: async () => [hit('BV0OTHER', '周杰伦 稻香 官方MV')],
+    };
+    const pick = await searchBiliWithFallback(client, '根本不存在的歌曲 XYZQWERTY');
+    expect(pick.confident).toBe(false);
+    expect(pick.reason === 'weak-match' || pick.reason === 'partial').toBe(true);
   });
 });

@@ -217,7 +217,9 @@ describe('原地重新翻唱', () => {
         },
       };
 
-      const result = await rerunSession(data, engine, id, { pitch: 5 });
+      const result = await rerunSession(data, engine, id, {
+        pitch: 5, silenceGate: false, f0OctaveFix: true, f0Method: 'sw2',
+      });
       expect(seen).toMatchObject({
         stem: join(dir, 'stems/vocals.wav'),
         inst: join(dir, 'stems/inst.wav'),
@@ -226,10 +228,13 @@ describe('原地重新翻唱', () => {
         pitch: 5,
         indexRate: 0.3,
         protect: 0.33,
-        chunk: true,
+        chunkMode: 'fixed',
         expectedSec: 12.5,
+        silenceGate: false,
+        f0OctaveFix: true,
+        f0Method: 'sw2',
       });
-      expect(result.session.converted.defaults).toEqual({ pitch: 5, indexRate: 0.3, protect: 0.33, chunk: true });
+      expect(result.session.converted.defaults).toEqual({ pitch: 5, indexRate: 0.3, protect: 0.33, chunkMode: 'fixed' });
       expect(result.session.mix.rmsRatio).toBe(2.5);
       expect(result.session.engine.modelSampleRate).toBe(48000);
       expect(result.session.segments[0].muted).toBe(true);
@@ -283,8 +288,13 @@ describe('选段重跑留备份', () => {
         restoreRange: async () => { throw new Error('不该调用'); },
       };
 
-      const result = await rerunRange(data, engine, id, { startSec: 1, endSec: 2, pitch: 3 });
-      expect(seen).toMatchObject({ startSec: 1, endSec: 2, pitch: 3, protect: 0.33 });
+      const result = await rerunRange(data, engine, id, {
+        startSec: 1, endSec: 2, pitch: 3, breathGuard: false, silenceChunk: true, f0Method: 'sw2',
+      });
+      expect(seen).toMatchObject({
+        startSec: 1, endSec: 2, pitch: 3, protect: 0.33,
+        breathGuard: false, silenceChunk: true, f0Method: 'sw2',
+      });
       const req = seen as unknown as { backupPath?: string } | null;
       const backupAbs = String(req?.backupPath ?? '');
       expect(backupAbs.startsWith(join(dir, 'segments'))).toBe(true);

@@ -1,0 +1,165 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const client = readFileSync(fileURLToPath(new URL('../src/webui/client.ts', import.meta.url)), 'utf8');
+const text = readFileSync(fileURLToPath(new URL('../src/webui/text.ts', import.meta.url)), 'utf8');
+const world = readFileSync(fileURLToPath(new URL('../src/world.ts', import.meta.url)), 'utf8');
+
+/** 截出某个函数体，避免整份 client.ts 里的其它调用干扰断言。 */
+function functionBlock(name: string): string {
+  const start = client.indexOf(name);
+  expect(start).toBeGreaterThanOrEqual(0);
+  const end = client.indexOf('\n    }', start);
+  expect(end).toBeGreaterThan(start);
+  return client.slice(start, end);
+}
+
+describe('结果编辑选择会话后不自动跳转', () => {
+  it('选会话不再调用 scrollIntoView，只刷新结果编辑数据', () => {
+    expect(client).not.toContain('sheet.scrollIntoView');
+    const block = functionBlock('function chooseSession(');
+    expect(block).not.toContain('scrollIntoView');
+    expect(block).toContain('void loadRefine(id)');
+    expect(block).toContain('drawWave()');
+  });
+
+  it('选跑调区间只展开折叠卡，不滚动页面', () => {
+    expect(client).not.toContain('waveSheet.el.scrollIntoView');
+    const block = functionBlock('function selectRegion(');
+    expect(block).not.toContain('scrollIntoView');
+    expect(block).toContain('.open = true');
+  });
+});
+
+describe('选段重跑的请求级音高跟踪器', () => {
+  it('下拉把 f0Method 作为本次请求参数下发，并支持「不重新追踪」', () => {
+    expect(client).toContain("const f0Method = rangeF0.value === 'sw2' ? 'sw2' : noRetrack ? 'none' : 'rmvpe';");
+    expect(client).toContain("rangeF0.value = s.defaults.f0Method === 'sw2' ? 'sw2' : 'rmvpe'");
+    expect(client).toContain('{ value: \'none\', label: t.f0TrackerNone }');
+    expect(text).toContain('f0TrackerHint');
+    expect(text).toContain('f0TrackerNone');
+  });
+
+  it('标签改名为「重新追踪音高」，说明文字讲的是要不要重新检测', () => {
+    expect(text).toContain("f0Tracker: '重新追踪音高'");
+    expect(text).toContain("f0Tracker: 'Re-track pitch'");
+    expect(text).toContain('决定重跑时要不要重新检测这一段');
+    expect(text).toContain('choose whether this span is pitch-detected again');
+  });
+
+  it('没有可沿用的曲线时禁用「沿用现有曲线」并明确提示', () => {
+    expect(client).toContain('if (rangeF0None) rangeF0None.disabled = !hasCurve;');
+    expect(client).toContain('if (!hasCurve && rangeF0.value === \'none\') rangeF0.value = \'rmvpe\';');
+    expect(client).toContain('if (noRetrack && !(editSaved || editDirty))');
+    expect(text).toContain('f0TrackerNoCurve');
+    expect(text).toContain('当前没有可沿用的曲线');
+  });
+
+  it('编辑优先：有编辑曲线时不再锁死下拉，改检测器只补未编辑的帧', () => {
+    expect(client).toContain('rangeF0.disabled = false;');
+    expect(client).toContain('rangeTrackerLine.textContent = hasCurve ? t.f0TrackerCurveHint : t.f0TrackerHint;');
+    expect(text).toContain('f0TrackerCurveHint');
+    expect(text).toContain('所有手动编辑都优先保留');
+  });
+
+  it('重跑完成后只在冲突帧数大于 0 时提示', () => {
+    expect(client).toContain('const forced = done?.forcedFrames ?? 0;');
+    expect(client).toContain('${forced > 0 ? ` · ${t.rangeForcedKept(forced)}` : \'\'}');
+    expect(text).toContain('rangeForcedKept');
+    expect(text).toContain('因新检测判为清音而被强制保留');
+  });
+});
+
+describe('音高编辑区收尾', () => {
+  it('三条滑杆复用翻唱页同一套 .rvc-slider 轨道与 --rvc-fill 填充', () => {
+    expect(client).toContain('const editCenter = slider(t.pitchCenter, 0, 1, 0.05, t.pitchPercentValue);');
+    expect(client).toContain('const editFlatten = slider(t.pitchFlatten, 0, 1, 0.05, t.pitchPercentValue);');
+    expect(client).toContain('const editTranspose = slider(');
+    expect(client).toContain('TRANSPOSE_CENTS_DRAG_STEP,');
+    expect(client).toContain('t.pitchCentsValue,');
+    expect(client).toContain('syncSliderFill(input)');
+  });
+
+  it('跑调区间包成默认收起的折叠卡，展开状态走 foldSheet 的持久化 memo', () => {
+    const start = client.indexOf("ui.foldSheet('rvc-pitch-regions'");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const block = client.slice(start, client.indexOf('});', start));
+    expect(block).toContain('defaultOpen: false');
+    expect(client).toContain('pitchRegionsSheet.body.append(pitchList)');
+    expect(client).toContain('pitchRegionsSheet.el');
+  });
+
+  it('移调改音分：±1200、粗步进滑杆、精确到 1 音分的数字框', () => {
+    expect(client).toContain("editTranspose.input.classList.add('rvc-slider-center')");
+    expect(client).toContain('snapTransposeCents(raw)');
+    expect(client).toContain('clampTransposeCents(');
+    expect(client).toContain('editTransposeNumber.step = \'1\'');
+    expect(client).toContain('editTranspose.wrap.append(editTransposeNumber)');
+    expect(text).toContain("pitchTranspose: '移调（音分）'");
+    expect(text).toContain("pitchTranspose: 'Transpose (cents)'");
+  });
+
+  it('量化强度默认 0；点量化时明确提示不会改动曲线', () => {
+    expect(client).toContain('setSlider(editCenter, 0);');
+    expect(client).toContain('if (!(centerValue > 0)) { msg.textContent = t.pitchCenterZero; return; }');
+    expect(text).toContain('pitchCenterZero');
+  });
+
+  it('量化强度与保留原曲线下方的小字中英文都在', () => {
+    expect(text).toContain('把唱偏的音往准音上拉多少');
+    expect(text).toContain('一个音内部的颤音、滑音留多少');
+    expect(text).toContain('How far off-key notes are pulled');
+    expect(text).toContain('How much of each note');
+    expect(client).toContain('t.pitchCenterHint');
+    expect(client).toContain('t.pitchFlattenHint');
+  });
+});
+
+describe('音高编辑文案', () => {
+  it('下拉改名并说明只移动选区，中英文同步', () => {
+    expect(text).toContain("pitchNoteSelect: '音符定位（设为选区）'");
+    expect(text).toContain("pitchNoteSelect: 'Locate note (sets selection)'");
+  });
+
+  it('说明三个编辑项作用在选区，无选区时为整首', () => {
+    expect(text).toContain('下面三项都作用在波形上当前拖出的选区；没有选区时是整首');
+    expect(text).toContain('All three edit controls act on the selection you drag on the waveform');
+  });
+});
+
+describe('还原选中段', () => {
+  it('原始曲线取未编辑的 out/f0.csv，编辑仍只写 out/f0-edit.csv', () => {
+    expect(world).toContain('const base = frames.map((frame) => frame.f0);');
+    expect(world).toContain('// 原始检测曲线（未编辑的 out/f0.csv）：面板「还原选中段」按帧写回它。');
+    expect(world).toContain("const target = join(dir, 'out', 'f0-edit.csv');");
+  });
+
+  it('按钮放在底部按钮行、紧挨「还原」，并有独立的中英文案', () => {
+    expect(client).toContain('rangeActs.append(rerunRangeBtn, rangeRevertBtn, restoreSelBtn, auditionBtn, f0Btn);');
+    expect(text).toContain("pitchRestoreSelection: '还原选中段'");
+    expect(text).toContain("pitchRestoreSelection: 'Restore selection'");
+  });
+
+  it('没有选区时禁用并提示先选一段，不会退回整首', () => {
+    expect(client).toContain('restoreSelBtn.disabled = !(selectedId && state?.ready && editF0 && editBase && !busy && hasSel);');
+    expect(client).toContain('restoreSelBtn.title = hasSel ? t.pitchRestoreHint : t.pitchRestoreNeedSelection;');
+    expect(text).toContain("pitchRestoreNeedSelection: '先在波形上选一段。'");
+    expect(text).toContain("pitchRestoreNeedSelection: 'Select a span on the waveform first.'");
+    const block = functionBlock('function restoreSelection(');
+    expect(block).toContain('if (!hasWaveSelection())');
+    expect(block).toContain('restoreF0Range(editF0, editBase, from, to)');
+  });
+
+  it('选区内本来没改过时提示而不是静默成功', () => {
+    expect(client).toContain('if (!result.restored) { msg.textContent = t.pitchRestoreUnchanged; return; }');
+    expect(text).toContain("pitchRestoreUnchanged: '这段没有改动过，无需还原。'");
+    expect(text).toContain("pitchRestoreUnchanged: 'This span has no changes to restore.'");
+  });
+
+  it('与「还原曲线」区分：新按钮只还原选区，整条丢弃仍走「还原曲线」', () => {
+    expect(text).toContain("pitchResetHint: '丢弃整条编辑曲线（所有段落），不只是选区。'");
+    expect(text).toContain("pitchResetHint: 'Discards the entire edited curve (all spans), not just the selection.'");
+    expect(client).toContain('editResetBtn.title = t.pitchResetHint;');
+  });
+});

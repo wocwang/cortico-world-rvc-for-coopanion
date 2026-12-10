@@ -4,12 +4,13 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Logger, ToolOutcome, WorldHost } from 'cortico/core/types.ts';
 import { RVC_DEFAULTS, configGroups, idleDelayMs } from '../src/config.ts';
-import { MELBAND_FILES, UVR_MODEL_FILE } from '../src/catalog.ts';
+import { parseRequestToggles, requestTogglePayload } from '../src/engine.ts';
+import { DERVERB_FILES, MELBAND_FILES, UVR_MODEL_FILE } from '../src/catalog.ts';
 import { createSession, readSession, writeSession, type RefineSession } from '../src/session.ts';
 import { saveToLibrary } from '../src/library.ts';
 import type { SongPlayer } from '../src/player.ts';
-import type { WavInfo } from '../src/wav.ts';
-import { RvcWorld, isMemoryError, resolveVoice } from '../src/world.ts';
+import { parseWav, type WavInfo } from '../src/wav.ts';
+import { RvcWorld, isMemoryError, resolveCoverMix, resolveRemixMix, resolveVoice } from '../src/world.ts';
 import type { BiliClient, BiliPick, SearchHit } from '../src/bili.ts';
 
 const roots: string[] = [];
@@ -53,6 +54,29 @@ async function makeWorld(
   const decl = world.webUi('zh');
   return { world, dataDir, invoke: (method, args = []) => decl.invoke!('service', method, args) };
 }
+
+/** 在已有数据目录上再起一个 World，模拟刷新页面 / 重启宿主后的读取。 */
+async function reopenWorld(dataDir: string, overrides: Partial<typeof RVC_DEFAULTS> = {}): Promise<RvcWorld> {
+  const world = new RvcWorld({
+    cfg: { ...RVC_DEFAULTS, enabled: true, httpApi: false, voice: '', ...overrides },
+    dataDir,
+    packageDir: join(dataDir, 'pkg'),
+    libraryDir: join(dataDir, 'library'),
+    runtimesRoot: () => join(dataDir, 'runtimes'),
+    bili: {
+      search: async () => { throw new Error('测试未注入 B 站客户端'); },
+      fetch: async () => { throw new Error('测试未注入 B 站客户端'); },
+    },
+  });
+  worlds.push(world);
+  await world.start({ log } as unknown as WorldHost);
+  return world;
+}
+
+/** 面板状态里这四个高级参数开关的初值。 */
+type CoverToggleDefaults = {
+  defaults: { breathGuard: boolean; highGuard: boolean; highRescue: boolean; f0OctaveFix: boolean };
+};
 
 interface FakePlayer extends SongPlayer {
   cuts: number;
@@ -186,7 +210,7 @@ describe('World 面板数据面', () => {
     const { world } = await makeWorld();
     const decl = world.webUi('zh');
     expect(decl.panels?.map((p) => p.id)).toEqual(['service', 'convert', 'cover', 'voices']);
-    expect(decl.config?.map((g) => g.id)).toEqual(['world:rvc', 'world:rvc:defaults', 'world:rvc:service']);
+    expect(decl.config?.map((g) => g.id)).toEqual(['world:rvc', 'world:rvc:advanced', 'world:rvc:defaults', 'world:rvc:service']);
     expect(world.webUi('en').panels?.[0]?.title).toBe('Service');
   });
 
@@ -1021,6 +1045,23 @@ describe('B 站一键翻唱', () => {
     expect(fetched).toBe(0);
   });
 
+  it('biliSearch 直接识别 BV 号与链接，不走搜索', async () => {
+    let searched = 0;
+    const bili: BiliClient = {
+      search: async () => { searched += 1; return []; },
+      fetch: async () => { throw new Error('不该下载'); },
+    };
+    const { invoke, dataDir } = await makeWorld({}, undefined, bili);
+    installUvr(dataDir);
+    const byId = (await invoke('biliSearch', ['BV1d4411N7zD'])) as BiliPick;
+    expect(byId.confident).toBe(true);
+    expect(byId.candidates.map((item) => item.bvid)).toEqual(['BV1d4411N7zD']);
+    expect(byId.diag?.tier).toBe(0);
+    const byLink = (await invoke('biliSearch', ['https://www.bilibili.com/video/BV1DJ4m1n75P?p=1'])) as BiliPick;
+    expect(byLink.candidates[0]?.bvid).toBe('BV1DJ4m1n75P');
+    expect(searched).toBe(0);
+  });
+
   it('桌宠点歌库未命中 + 低置信：回候选，不下载也不播放', async () => {
     const player = fakePlayer();
     let fetched = 0;
@@ -1172,6 +1213,75 @@ describe('B 站一键翻唱', () => {
   });
 });
 
+/** 造一段 16-bit 单声道 PCM WAV（1 秒 1000 样本），用来验证试听切片。 */
+function pcm16Wav(seconds: number, sampleRate = 1000): Buffer {
+  const frames = Math.round(seconds * sampleRate);
+  const data = Buffer.alloc(frames * 2);
+  for (let i = 0; i < frames; i += 1) data.writeInt16LE(i & 0x7fff, i * 2);
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(data.length, 40);
+  return Buffer.concat([header, data]);
+}
+
+describe('试听接口只回选区', () => {
+  async function worldWithFakeMix(wav: Buffer) {
+    const built = await makeWorld({ autoStart: false });
+    const { id, dir } = seedSession(built.dataDir, { stems: true });
+    // 试听上限按整首时长算；把会话时长拉长到 2 分钟才能测到 60 秒边界。
+    const rec = readSession(built.dataDir, id)!;
+    rec.source.durationSec = 120;
+    writeSession(built.dataDir, id, rec);
+    mkdirSync(join(dir, 'vocals'), { recursive: true });
+    writeFileSync(join(dir, 'vocals', 'conv.wav'), Buffer.alloc(64));
+    writeFileSync(join(dir, 'stems', 'inst.wav'), Buffer.alloc(64));
+    const remix = async (args: { output: string }) => {
+      writeFileSync(args.output, wav);
+      return { peakScale: 1, ms: 1 };
+    };
+    (built.world as unknown as {
+      engine: {
+        ready: () => boolean;
+        stop: () => Promise<void>;
+        remix: typeof remix;
+        vocalOnly: typeof remix;
+      };
+    }).engine = { ready: () => true, stop: async () => undefined, remix, vocalOnly: remix };
+    return { ...built, id };
+  }
+
+  it('返回的 WAV 只有选区长度，且是二进制而不是 JSON', async () => {
+    const { world, id } = await worldWithFakeMix(pcm16Wav(3));
+    const out = await (world as unknown as {
+      previewSession: (id: string, raw: Record<string, unknown>) => Promise<{ $binary: { mime: string; base64: string } }>;
+    }).previewSession(id, { startSec: 0.5, endSec: 1.5, format: 'wav' });
+    expect(out.$binary.mime).toBe('audio/wav');
+    const audio = Buffer.from(out.$binary.base64, 'base64');
+    expect(audio.subarray(0, 4).toString('ascii')).toBe('RIFF');
+    expect(parseWav(audio)?.durationSec).toBe(1);
+  });
+
+  it('超过 60 秒或空选区直接报错，避免把整首塞进 RPC', async () => {
+    const { world, id } = await worldWithFakeMix(pcm16Wav(3));
+    const preview = (raw: Record<string, unknown>) => (world as unknown as {
+      previewSession: (id: string, raw: Record<string, unknown>) => Promise<unknown>;
+    }).previewSession(id, raw);
+    await expect(preview({ startSec: 0, endSec: 61, format: 'wav' })).rejects.toThrow(/最多 60 秒/);
+    await expect(preview({ startSec: 1, endSec: 1.01, format: 'wav' })).rejects.toThrow(/选区太短/);
+  });
+});
+
 describe('闲置回收配置', () => {
   it('默认输出格式：出厂 WAV，配置分组里有 wav / mp3 选项', () => {
     expect(RVC_DEFAULTS.outputFormat).toBe('wav');
@@ -1238,12 +1348,19 @@ describe('点歌与翻唱默认值配置', () => {
       defaults: {
         singKind: string; panelKind: string; outputFormat: string;
         saveToLibrary: boolean; keepSource: boolean;
+        splitLead: boolean; dereverb: boolean; autoKey: boolean;
+        breathGuard: boolean; highGuard: boolean; highRescue: boolean; f0OctaveFix: boolean;
+        backGain: number; dereverbStrength: number;
         pitch: number; indexRate: number; protect: number;
       };
     };
     expect(state.defaults).toEqual({
       singKind: 'cover', panelKind: 'clean', outputFormat: 'mp3',
       saveToLibrary: false, keepSource: false,
+      splitLead: false, dereverb: false, autoKey: false,
+      pitchMode: 'manual', f0Method: 'rmvpe',
+      breathGuard: true, highGuard: true, highRescue: false, f0OctaveFix: false,
+      backGain: 0.4, dereverbStrength: 0.6, chunkMode: 'silence',
       pitch: 2, indexRate: 0.42, protect: 0.2,
     });
   });
@@ -1266,6 +1383,101 @@ describe('点歌与翻唱默认值配置', () => {
     expect(state.defaults).toMatchObject({ pitch: 4, indexRate: 0.5, protect: 0.25 });
   });
 
+  it('四个高级参数开关拨动后立即落盘，并按新值渲染', async () => {
+    const { invoke, dataDir } = await makeWorld();
+    await invoke('coverToggles', [{
+      breathGuard: false, highGuard: false, f0OctaveFix: true, highRescue: true,
+    }]);
+    expect(JSON.parse(readFileSync(join(dataDir, 'cover-toggles.json'), 'utf8'))).toEqual({
+      breathGuard: false, highGuard: false, highRescue: true, f0OctaveFix: true,
+      splitLead: false, dereverb: false, pitchMode: 'manual', keepSource: true, saveToLibrary: true,
+    });
+    const state = await invoke('state') as CoverToggleDefaults;
+    expect(state.defaults).toMatchObject({
+      breathGuard: false, highGuard: false, highRescue: true, f0OctaveFix: true,
+    });
+  });
+
+  it('刷新后（新 World 读同一数据目录）按上次选择恢复四个开关', async () => {
+    const { invoke, dataDir } = await makeWorld();
+    await invoke('coverToggles', [{
+      breathGuard: false, highGuard: false, f0OctaveFix: true, highRescue: true,
+    }]);
+    const reopened = await reopenWorld(dataDir);
+    const state = await reopened.webUi('zh').invoke!('service', 'state', []) as CoverToggleDefaults;
+    expect(state.defaults).toMatchObject({
+      breathGuard: false, highGuard: false, highRescue: true, f0OctaveFix: true,
+    });
+  });
+
+  it('首次没有存储时四个开关回落到配置当前值（升级兼容）', async () => {
+    const { invoke } = await makeWorld({
+      breathGuard: false, highGuard: false, highRescue: true, f0OctaveFix: true,
+    });
+    const state = await invoke('state') as CoverToggleDefaults;
+    expect(state.defaults).toMatchObject({
+      breathGuard: false, highGuard: false, highRescue: true, f0OctaveFix: true,
+    });
+  });
+
+  it('坏掉或字段非法的 cover-toggles.json 不影响启动，回落到配置值', async () => {
+    const { invoke, dataDir } = await makeWorld({
+      breathGuard: false, highGuard: true, highRescue: true, f0OctaveFix: false,
+    });
+    writeFileSync(join(dataDir, 'cover-toggles.json'), '{"breathGuard":"no","highGuard":0}');
+    const state = await invoke('state') as CoverToggleDefaults;
+    expect(state.defaults).toMatchObject({
+      breathGuard: false, highGuard: true, highRescue: true, f0OctaveFix: false,
+    });
+  });
+
+  it('拆主唱/去混响/音高模式/保留原声/入库复选往返落盘，刷新后恢复', async () => {
+    const { invoke, dataDir } = await makeWorld();
+    await invoke('coverToggles', [{
+      splitLead: true,
+      dereverb: true,
+      pitchMode: 'auto',
+      keepSource: false,
+      saveToLibrary: false,
+    }]);
+    expect(JSON.parse(readFileSync(join(dataDir, 'cover-toggles.json'), 'utf8'))).toMatchObject({
+      splitLead: true, dereverb: true, pitchMode: 'auto', keepSource: false, saveToLibrary: false,
+    });
+    const reopened = await reopenWorld(dataDir);
+    const state = await reopened.webUi('zh').invoke!('service', 'state', []) as {
+      defaults: Record<string, unknown>;
+    };
+    expect(state.defaults).toMatchObject({
+      splitLead: true, dereverb: true, pitchMode: 'auto', keepSource: false, saveToLibrary: false,
+    });
+  });
+
+  it('旧版 cover-toggles.json 缺少新字段时按配置回落，不影响启动', async () => {
+    const { invoke, dataDir } = await makeWorld({
+      splitLead: true, dereverb: true, autoKey: true, keepSource: false, saveToLibrary: false,
+    });
+    // 0.5.16 的文件只有四个布尔开关。
+    writeFileSync(join(dataDir, 'cover-toggles.json'), '{"breathGuard":false,"highGuard":false,"highRescue":true,"f0OctaveFix":true}\n');
+    const state = await invoke('state') as { defaults: Record<string, unknown> };
+    expect(state.defaults).toMatchObject({
+      breathGuard: false, highGuard: false, highRescue: true, f0OctaveFix: true,
+      splitLead: true, dereverb: true, pitchMode: 'auto', keepSource: false, saveToLibrary: false,
+    });
+  });
+
+  it('音高模式与新增复选字段非法时逐项丢弃，各自回落配置', async () => {
+    const { invoke, dataDir } = await makeWorld({
+      splitLead: true, dereverb: false, autoKey: false, keepSource: true, saveToLibrary: false,
+    });
+    writeFileSync(join(dataDir, 'cover-toggles.json'), JSON.stringify({
+      splitLead: 'yes', dereverb: true, pitchMode: 'sometimes', keepSource: 0, saveToLibrary: false,
+    }));
+    const state = await invoke('state') as { defaults: Record<string, unknown> };
+    expect(state.defaults).toMatchObject({
+      splitLead: true, dereverb: true, pitchMode: 'manual', keepSource: true, saveToLibrary: false,
+    });
+  });
+
   it('嘴型开关写进环境变量', async () => {
     const off = await makeWorld({ mouthAnimation: false });
     expect(off.world!.envPromptVars()!['rvc.mouth']).toContain('已关闭');
@@ -1273,21 +1485,157 @@ describe('点歌与翻唱默认值配置', () => {
     expect(on.world!.envPromptVars()!['rvc.mouth']).toContain('已开启');
   });
 });
-describe('静音门、气声保护、高音保护与高音补救', () => {
-  it('四个后处理默认都开，且都能在变声参数分组里关掉', () => {
-    expect(RVC_DEFAULTS.silenceGate).toBe(true);
-    expect(RVC_DEFAULTS.breathGuard).toBe(true);
-    expect(RVC_DEFAULTS.highGuard).toBe(true);
-    expect(RVC_DEFAULTS.highRescue).toBe(true);
+describe('去混响', () => {
+  it('默认关闭；强度与和声音量只在面板/请求级，不再有全局数字项', () => {
+    expect(RVC_DEFAULTS.dereverb).toBe(false);
+    expect('dereverbStrength' in RVC_DEFAULTS).toBe(false);
+    expect('backGain' in RVC_DEFAULTS).toBe(false);
     const zh = configGroups('zh').find((g) => g.id === 'world:rvc')?.schema.properties ?? {};
-    expect(zh['worlds.rvc.silenceGate']).toMatchObject({ type: 'boolean' });
-    expect(zh['worlds.rvc.breathGuard']).toMatchObject({ type: 'boolean' });
-    expect(zh['worlds.rvc.highGuard']).toMatchObject({ type: 'boolean' });
-    expect(zh['worlds.rvc.highRescue']).toMatchObject({ type: 'boolean' });
+    const zhAdvanced = configGroups('zh').find((g) => g.id === 'world:rvc:advanced')?.schema.properties ?? {};
+    expect(zh['worlds.rvc.dereverb']).toBeUndefined();
+    expect(zhAdvanced['worlds.rvc.dereverbStrength']).toBeUndefined();
     const en = configGroups('en').find((g) => g.id === 'world:rvc')?.schema.properties ?? {};
-    expect(en['worlds.rvc.breathGuard']).toMatchObject({ type: 'boolean' });
-    expect(en['worlds.rvc.highGuard']).toMatchObject({ type: 'boolean' });
-    expect(en['worlds.rvc.highRescue']).toMatchObject({ type: 'boolean' });
+    const enAdvanced = configGroups('en').find((g) => g.id === 'world:rvc:advanced')?.schema.properties ?? {};
+    expect(en['worlds.rvc.dereverb']).toBeUndefined();
+    expect(enAdvanced['worlds.rvc.dereverbStrength']).toBeUndefined();
+  });
+
+  it('权重按 pin 的字节数与 sha256 注册，来源指向 ModelScope 镜像', () => {
+    expect(DERVERB_FILES[0]).toMatchObject({
+      path: 'dereverb_bs_roformer_anvuew_sdr_22.5050.ckpt',
+      bytes: 204496717,
+      sha256: 'b4dfa4c4aa251c0afc303e5d512d904a1c2255e51d8d0dbfbddb18d740563d42',
+    });
+    expect(DERVERB_FILES[1]).toMatchObject({
+      path: 'dereverb_bs_roformer_anvuew_sdr_22.5050.yaml',
+      bytes: 1626,
+      sha256: '3e2e8ec6b33384b089e5a6d9c80e858d7f10cfa8febbfe28d808d963df56365d',
+    });
+    expect(DERVERB_FILES[0]!.sources[0]).toContain('pymss-project/pymss-models');
+    expect(DERVERB_FILES[0]!.sources[0]).toContain('reverb_echo_control/dereverb');
+  });
+
+  it('状态里能看到下载任务与当前开关/强度，默认未下载、关闭', async () => {
+    const { invoke } = await makeWorld();
+    const state = (await invoke('state')) as State & {
+      dereverb: { phase: string };
+      dereverbEnabled: boolean;
+      dereverbStrength: number;
+    };
+    expect(state.dereverb.phase).toBe('absent');
+    expect(state.dereverbEnabled).toBe(false);
+    expect(state.dereverbStrength).toBe(0.6);
   });
 });
 
+describe('和声/去混响请求级覆盖', () => {
+  it('首次翻唱：请求带了用请求值，没带回落 worker 缺省 0.4 / 0.6，越界夹到 0..1', () => {
+    expect(resolveCoverMix({})).toEqual({ backGain: 0.4, dereverbStrength: 0.6 });
+    expect(resolveCoverMix({ backGain: 0.9, dereverbStrength: '0.1' })).toEqual({
+      backGain: 0.9, dereverbStrength: 0.1,
+    });
+    expect(resolveCoverMix({ backGain: 2, dereverbStrength: -1 })).toEqual({
+      backGain: 1, dereverbStrength: 0,
+    });
+    // NaN / 非数字字符串按没带处理，仍回落 0.4 / 0.6。
+    expect(resolveCoverMix({ backGain: Number.NaN, dereverbStrength: 'oops' })).toEqual({
+      backGain: 0.4, dereverbStrength: 0.6,
+    });
+  });
+
+  it('重新混音：只覆盖请求里显式给了的项，其余沿用会话冻结值', () => {
+    const session = { mix: { backGain: 0.3, dereverbStrength: 0.4 } } as RefineSession;
+    expect(resolveRemixMix({}, session)).toEqual({});
+    expect(resolveRemixMix({ backGain: 0.8 }, session)).toEqual({ backGain: 0.8 });
+    expect(resolveRemixMix({ dereverbStrength: 0.9 }, session)).toEqual({ dereverbStrength: 0.9 });
+    expect(resolveRemixMix({ backGain: 0.8, dereverbStrength: 0.9 }, session)).toEqual({
+      backGain: 0.8, dereverbStrength: 0.9,
+    });
+    // 会话里没有旧值（老会话）时，非法值回落到默认 0.4 / 0.6。
+    expect(resolveRemixMix({ backGain: 'x', dereverbStrength: 'y' }, { mix: {} } as RefineSession)).toEqual({
+      backGain: 0.4, dereverbStrength: 0.6,
+    });
+  });
+});
+
+describe('静音门、高音保护与高级选项', () => {
+  it('常用开关留在主分组，输出保护与高音修复各自成组', () => {
+    expect(RVC_DEFAULTS.silenceGate).toBe(true);
+    expect(RVC_DEFAULTS.breathGuard).toBe(true);
+    expect(RVC_DEFAULTS.highGuard).toBe(true);
+    expect(RVC_DEFAULTS.highRescue).toBe(false);
+    const zh = configGroups('zh').find((g) => g.id === 'world:rvc')?.schema.properties ?? {};
+    const zhAdvanced = configGroups('zh').find((g) => g.id === 'world:rvc:advanced')?.schema.properties ?? {};
+    expect(zh['worlds.rvc.silenceGate']).toMatchObject({ type: 'boolean' });
+    // 输出保护与高音修复搬到翻唱页：设置页不再有它们的 schema 分组。
+    expect(zh['worlds.rvc.highGuard']).toBeUndefined();
+    expect(zh['worlds.rvc.breathGuard']).toBeUndefined();
+    expect(configGroups('zh').some((g) => g.id === 'world:rvc:protect')).toBe(false);
+    expect(configGroups('zh').some((g) => g.id === 'world:rvc:pitchfix')).toBe(false);
+    expect(zhAdvanced['worlds.rvc.f0Method']).toMatchObject({ type: 'string' });
+    const en = configGroups('en').find((g) => g.id === 'world:rvc')?.schema.properties ?? {};
+    expect(en['worlds.rvc.highGuard']).toBeUndefined();
+    expect(configGroups('en').some((g) => g.id === 'world:rvc:protect')).toBe(false);
+    expect(configGroups('en').some((g) => g.id === 'world:rvc:pitchfix')).toBe(false);
+  });
+
+  it('高级字段保留类型与默认值，旧配置仍可解析', () => {
+    expect(RVC_DEFAULTS.highRescue).toBe(false);
+    expect(RVC_DEFAULTS.breathGuard).toBe(true);
+    expect(RVC_DEFAULTS.f0Method).toBe('rmvpe');
+    // 已删除的 f0Inject / octaveAlign 不再出现在默认值与 schema 里；
+    // schema 仍是开放对象，旧配置里残留的同名字段会被忽略、不影响解析。
+    expect('f0Inject' in RVC_DEFAULTS).toBe(false);
+    expect('octaveAlign' in RVC_DEFAULTS).toBe(false);
+    for (const group of configGroups('zh')) {
+      const schema = group.schema as { additionalProperties?: unknown; properties?: Record<string, unknown> };
+      expect(schema.additionalProperties).toBeUndefined();
+      expect(schema.properties?.['worlds.rvc.f0Inject']).toBeUndefined();
+      expect(schema.properties?.['worlds.rvc.octaveAlign']).toBeUndefined();
+    }
+  });
+});
+
+describe('请求级开关', () => {
+  it('请求带了的项原样下发，没带的项省略，交给 worker 的环境变量兜底', () => {
+    expect(requestTogglePayload({ silenceGate: false, f0Method: 'sw2' })).toEqual({
+      silenceGate: false,
+      f0Method: 'sw2',
+    });
+    expect(requestTogglePayload({
+      breathGuard: false, highGuard: false, highRescue: true, f0OctaveFix: true,
+    })).toEqual({ breathGuard: false, highGuard: false, highRescue: true, f0OctaveFix: true });
+    expect(requestTogglePayload({})).toEqual({});
+  });
+
+  it('七个开关：请求值覆盖配置默认，没带的项回落配置', () => {
+    const config = {
+      silenceGate: true, breathGuard: true, highGuard: true, highRescue: false,
+      silenceChunk: true, f0OctaveFix: false, f0Method: 'rmvpe',
+    };
+    const merged = {
+      ...config,
+      ...parseRequestToggles({
+        breathGuard: false, highGuard: false, highRescue: true, f0OctaveFix: true,
+      }),
+    };
+    expect(merged).toEqual({
+      silenceGate: true, breathGuard: false, highGuard: false, highRescue: true,
+      silenceChunk: true, f0OctaveFix: true, f0Method: 'rmvpe',
+    });
+    // 请求没带这些键时完全等于配置值（旧接口与桌宠点歌的行为不变）。
+    expect({ ...config, ...parseRequestToggles({}) }).toEqual(config);
+    // 非布尔值不当作覆盖。
+    expect(parseRequestToggles({ breathGuard: '0', highRescue: 1 })).toEqual({});
+  });
+
+  it('f0Method 只接受 rmvpe / sw2 / none，非法值与缺省都回落调用方的配置值', () => {
+    expect(parseRequestToggles({ f0Method: 'sw2' })).toEqual({ f0Method: 'sw2' });
+    expect(parseRequestToggles({ f0Method: 'rmvpe' })).toEqual({ f0Method: 'rmvpe' });
+    // none = 沿用现有曲线、完全跳过检测；它不会回落到任何检测器默认值。
+    expect(parseRequestToggles({ f0Method: 'none' })).toEqual({ f0Method: 'none' });
+    expect(parseRequestToggles({ f0Method: 'pm' })).toEqual({});
+    expect(parseRequestToggles({ f0Method: 2 })).toEqual({});
+    expect(parseRequestToggles({})).toEqual({});
+  });
+});
