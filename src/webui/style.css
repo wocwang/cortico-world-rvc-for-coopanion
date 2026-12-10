@@ -10,6 +10,8 @@
 .rvc-acts { display: flex; gap: .4em; justify-content: flex-end; }
 .rvc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(9em, 1fr)); gap: .6em; margin: .6em 0; }
 .rvc-grid .field, .rvc-grid input, .rvc-grid select { width: 100%; }
+.rvc-pitch-row { display: grid; grid-template-columns: 6em 1fr; gap: .4em; align-items: center; }
+.rvc-pitch-row input:disabled, .rvc-pitch-row input.is-disabled { opacity: .5; cursor: not-allowed; }
 .rvc-slider { display: flex; align-items: center; gap: .5em; }
 .rvc-slider input { flex: 1; }
 /* 滑杆：自己画轨道与滑块，填充比例走 --rvc-fill。
@@ -44,13 +46,76 @@
   border-radius: 50%;
   background: var(--accent, #4a9eff);
 }
-.rvc-slider-value { min-width: 2.2em; text-align: right; font-size: .85em; opacity: .7; }
+.rvc-slider-value { min-width: 2.2em; text-align: right; font-size: .85em; opacity: .7; white-space: nowrap; }
+/* 移调的数字输入框：精确到 1 音分，宽度固定，不跟滑杆抢空间。 */
+.rvc-slider input[type="number"] {
+  flex: 0 0 5.5em;
+  width: 5.5em;
+  min-width: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+/* 移调滑杆独占一整行：滑杆 + 音分/半音读数 + 精确数字框。 */
+.rvc-pitch-wide { grid-column: 1 / -1; }
+.rvc-pitch-control { display: flex; flex-direction: column; gap: .25em; }
+.rvc-slider-hint { font-size: .78em; line-height: 1.35; opacity: .7; }
+/* 移调滑杆：中点 0 用一道竖线标出来，填充从中间向左右展开。 */
+.rvc-slider input[type="range"].rvc-slider-center::-webkit-slider-runnable-track {
+  background:
+    linear-gradient(to right,
+      transparent calc(50% - 1px),
+      var(--ink-dim, rgba(127, 127, 127, .9)) calc(50% - 1px),
+      var(--ink-dim, rgba(127, 127, 127, .9)) calc(50% + 1px),
+      transparent calc(50% + 1px)),
+    linear-gradient(to right,
+      var(--bg-2, rgba(127, 127, 127, .25)) 0 min(50%, var(--rvc-fill)),
+      var(--accent, #4a9eff) min(50%, var(--rvc-fill)) max(50%, var(--rvc-fill)),
+      var(--bg-2, rgba(127, 127, 127, .25)) max(50%, var(--rvc-fill)) 100%);
+}
 .rvc-dlrow { display: flex; flex-wrap: wrap; align-items: center; gap: .4em; }
 .rvc-log { max-height: 12em; overflow: auto; font-size: .8em; opacity: .8; white-space: pre-wrap; }
 .rvc-audio { width: 100%; margin: .6em 0; }
 .rvc-hint { font-size: .85em; opacity: .7; }
-.rvc-wave { display: block; width: 100%; height: 6.5em; margin: .6em 0 .3em; border-radius: 6px; cursor: crosshair; touch-action: none; background: var(--bg-2, rgba(127, 127, 127, .12)); }
+/* 翻唱页主表单：宿主给 .panelslot 直接子项设了 max-width + auto 边距，但 .sectionhead
+   自带的 margin 简写把左右边距重置为 0，于是贴着左边。这里只恢复水平自动边距；
+   宽度仍由宿主 max-width 约束，窄窗口下自动收窄，不会溢出。 */
+.sectionhead.rvc-cover-main { margin-inline: auto; }
+.rvc-wave { display: block; width: 100%; height: 6.5em; margin: .6em 0 .3em; border-radius: 6px; cursor: default; touch-action: none; background: var(--bg-2, rgba(127, 127, 127, .12)); }
 .rvc-wave:active { cursor: col-resize; }
+.rvc-wave-axis { display: flex; justify-content: space-between; margin: -.1em 0 .4em; font-size: .75em; opacity: .6; font-variant-numeric: tabular-nums; }
+.rvc-wave-axis[hidden] { display: none; }
+.rvc-paint-btn.is-active { background: var(--accent, #4a9eff); color: #fff; border-color: var(--accent, #4a9eff); }
+/* 撤回：方一点的小按钮，↶ 显眼但不占操作行空间。 */
+.rvc-undo-btn { flex: none; min-width: 2.1em; padding-inline: .45em; font-size: 1.05em; line-height: 1.1; }
+.rvc-undo-btn:disabled { opacity: .45; }
+/* 自动保存状态：操作按钮行里的小字，次要色；固定最小宽度，
+   三态切换时不会推着旁边的按钮左右晃。 */
+.rvc-save-status {
+  flex: none;
+  display: inline-block;
+  width: 11em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-right: .35em;
+  font-size: .78em;
+  line-height: 1.4;
+  text-align: right;
+  color: var(--ink-soft, rgba(127, 127, 127, .9));
+  white-space: nowrap;
+  user-select: none;
+}
+.rvc-save-status.is-saving { opacity: .7; }
+.rvc-save-status.is-failed {
+  color: var(--danger, var(--bad, #c0392b));
+  cursor: pointer;
+  text-decoration: underline dotted;
+}
+.rvc-save-status.is-failed:hover { text-decoration-style: solid; }
+.rvc-save-status:focus-visible { outline: 2px solid var(--accent, #4a9eff); outline-offset: 2px; }
+/* 画布可聚焦（tabIndex=0）才能用 Ctrl+Z；只在键盘聚焦时画出焦点环。 */
+.rvc-wave:focus-visible { outline: 2px solid var(--accent, #4a9eff); outline-offset: 2px; }
+/* 键盘快捷键的作用域容器：本身不改变布局。 */
+.rvc-pitch-edit { display: contents; }
 .rvc-segments { display: flex; flex-direction: column; gap: .5em; margin: .6em 0; }
 .rvc-seg { border: 1px solid var(--line, rgba(127, 127, 127, .25)); border-radius: 6px; padding: .5em .6em; }
 .rvc-seg-head { display: flex; gap: .6em; align-items: baseline; font-size: .9em; }
@@ -90,3 +155,29 @@
 
 .rvc-sortbar { display: flex; flex-wrap: wrap; gap: .4em; align-items: center; }
 .rvc-sortbar button[data-on="1"] { border-color: var(--accent, #4a9eff); color: var(--accent, #4a9eff); font-weight: 600; }
+/* 翻唱页的三个「本次」开关：一行胶囊，整块可点；原生 checkbox 透明铺满负责交互与键盘。 */
+.rvc-switches { display: flex; flex-wrap: wrap; gap: .4em; align-items: center; margin: .6em 0; }
+.rvc-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: .45em;
+  min-height: 2em;
+  padding: .3em .7em;
+  border: 1px solid var(--line, rgba(127, 127, 127, .35));
+  border-radius: 999px;
+  background: var(--bg-2, rgba(127, 127, 127, .08));
+  font-size: .9em;
+  line-height: 1.2;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color .15s, background .15s, color .15s;
+}
+.rvc-switch:hover { border-color: var(--accent, #4a9eff); }
+.rvc-switch:focus-within { outline: 2px solid var(--accent, #4a9eff); outline-offset: 1px; }
+.rvc-switch input[type="checkbox"] { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.rvc-switch-knob { position: relative; flex: none; width: 1.6em; height: .9em; border-radius: 999px; background: rgba(127, 127, 127, .45); transition: background .15s; }
+.rvc-switch-knob::after { content: ''; position: absolute; top: 50%; left: .15em; width: .6em; height: .6em; border-radius: 50%; background: #fff; opacity: .85; transform: translateY(-50%); transition: left .15s, opacity .15s; }
+.rvc-switch input:checked ~ .rvc-switch-knob { background: var(--accent, #4a9eff); }
+.rvc-switch input:checked ~ .rvc-switch-knob::after { left: .85em; opacity: 1; }
+.rvc-switch input:checked ~ .rvc-switch-text { color: var(--accent, #4a9eff); font-weight: 600; }

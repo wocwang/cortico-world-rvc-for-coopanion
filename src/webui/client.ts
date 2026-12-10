@@ -9,14 +9,47 @@ import type { WebUiClientBundle, WebUiPanel, WebUiPanelContext, WebUi, Disposabl
 import { panelText } from './text.ts';
 import { abRange, abSeek, carryPosition } from './ab.ts';
 import { actionNeedsSource, coverAction, coverDirty, type CoverAction, type CoverParams } from './dirty.ts';
-import { segmentWindow } from './preview.ts';
-import type { PitchAnalysis } from '../pitch.ts';
+import { pitchInputLocked, type PitchMode } from './pitch-mode.ts';
+import {
+  createAutoSaver,
+  createCurveHistory,
+  createFrameScheduler,
+  curveDirty,
+  hasEditedCurve,
+  isTextEntryTarget,
+  type SaveStatus,
+} from './pitch-edit.ts';
+import { bucketRect, paginate, segmentWindow, viewX, waveAxisTicks, wheelHitsWave, zoomView } from './preview.ts';
+import {
+  TRANSPOSE_CENTS_DRAG_STEP,
+  TRANSPOSE_CENTS_MAX,
+  TRANSPOSE_CENTS_MIN,
+  clampTransposeCents,
+  composeF0,
+  detectNotes,
+  paintF0,
+  restoreF0Range,
+  snapTransposeCents,
+  transposeF0,
+  type PitchAnalysis,
+  type PitchNote,
+} from '../pitch.ts';
+import type { RvcChunkMode } from '../config.ts';
 import './style.css';
 
 /** 本地版本的 `toDisposable`：浏览器 bundle 只允许 import type 框架，运行时要自带。 */
 function disposable(cleanup: () => void): Disposable {
   let done = false;
   return { dispose() { if (!done) { done = true; cleanup(); } } };
+}
+
+/** 保护清辅音：面板按 0–100% 显示，内部、配置与接口仍用 0–1。 */
+function protectPercent(value: number | undefined, fallback = 0.33): number {
+  return Math.round((value ?? fallback) * 100);
+}
+function protectValue(input: string | number): number {
+  const n = Number(input);
+  return Number.isFinite(n) ? Math.min(1, Math.max(0, n / 100)) : 0.33;
 }
 
 interface JobState {
@@ -34,17 +67,37 @@ interface ConvertDone {
   format: string;
 }
 interface CoverDone extends ConvertDone {
-  stages?: { separate?: number; convert?: number; mix?: number };
+  stages?: { separate?: number; dereverb?: number; convert?: number; mix?: number };
   peakScale?: number;
   sessionId?: string;
   /** 这次实际用的分离档：`mel_band` 为高质量，`mdx` 为默认。 */
   separator?: 'mel_band' | 'mdx';
   /** 高质量档没跑成（下载/显存/加载失败）时回退默认档的原因。 */
   separatorNote?: string;
+  /** 分离后人声的活跃占比（0..1，只提示不拦截）。 */
+  activeRatio?: number;
+  /** 自动定调：选了什么调、移了几个半音、伴奏怎么跟、依据的沙哑度。 */
+  autoKey?: {
+    applied: boolean;
+    key: number;
+    shift: number;
+    backingShift: number;
+    medianHz: number;
+    score: number | null;
+    notes?: number;
+    tableSource?: string;
+    note?: string;
+    ms?: number;
+  };
   /** 勾了「完成后保存到翻唱库」并成功时的结果。 */
   library?: { id: string; title: string; kind: 'clean' | 'cover'; file: string; duplicate: boolean };
   /** 勾了入库但失败的原因。 */
   libraryError?: string;
+  /** 这次是否实际去了混响，以及强度 / 耗时 / 跳过原因。 */
+  dereverb?: boolean;
+  dereverbStrength?: number;
+  dereverbMs?: number;
+  dereverbNote?: string;
 }
 interface BiliCandidate {
   bvid: string;
@@ -62,6 +115,12 @@ interface BiliPickResp {
   confident: boolean;
   reason: string;
   candidates: BiliCandidate[];
+  diag?: {
+    tier: number;
+    keyword: string;
+    filtered: number;
+    attempts: Array<{ tier: number; keyword: string; hits: number; relevant: number }>;
+  };
 }
 interface MixDone {
   at: number;
@@ -80,6 +139,8 @@ interface RangeDone {
   start: number;
   end: number;
   pitch: number;
+  /** 编辑有值、但新检测判为清音、仍被强制保留的帧数；0 或缺失时不提示。 */
+  forcedFrames?: number;
 }
 interface MasterDone extends MixDone {
   targetLufs: number;
@@ -111,6 +172,8 @@ interface SessionMix {
   fadeOutSec: number;
   peakScale: number;
   withBgm?: boolean;
+  backGain?: number;
+  dereverbStrength?: number;
 }
 interface RefineSession {
   id: string;
@@ -120,7 +183,7 @@ interface RefineSession {
     path: string;
     sampleRate: number;
     channels: number;
-    defaults: { pitch: number; indexRate: number; protect: number; chunk: boolean };
+    defaults: { pitch: number; indexRate: number; protect: number; chunkMode?: RvcChunkMode; chunk?: boolean };
   };
   segments: Array<{
     id: string;
@@ -214,6 +277,10 @@ interface PanelState {
   uvr5: boolean;
   /** 高质量分离权重（Mel-Band RoFormer）的下载状态；默认档不需要。 */
   melband: JobState;
+  /** 拆主唱权重（bs_roformer_karaoke_anvuew）的下载状态；开关关闭时不需要。 */
+  karaoke: JobState;
+  /** 去混响权重（dereverb_bs_roformer_anvuew_sdr_22.5050）的下载状态；开关关闭时不需要。 */
+  dereverb: JobState;
   /** 配置里是否选了高质量分离档。 */
   highSeparator: boolean;
   venv: JobState;
@@ -234,6 +301,24 @@ interface PanelState {
     pitch?: number;
     indexRate?: number;
     protect?: number;
+    /** 三个常用开关的全局默认；老版本 World 可能没有这三项。 */
+    splitLead?: boolean;
+    dereverb?: boolean;
+    autoKey?: boolean;
+    /** 音高控件上次拨到的模式：自动 / 手动。 */
+    pitchMode?: 'auto' | 'manual';
+    /** 选段重跑的音高跟踪器初值；老版本 World 没有这一项。 */
+    f0Method?: 'rmvpe' | 'sw2';
+    /** 翻唱页输出保护 / 高音修复的初值：上次拨动的选择优先，没有存储时是配置值；老版本 World 可能没有。 */
+    breathGuard?: boolean;
+    highGuard?: boolean;
+    highRescue?: boolean;
+    f0OctaveFix?: boolean;
+    /** 长音频三态默认；老版本 World 没有这一项。 */
+    chunkMode?: RvcChunkMode;
+    /** 和声音量与去混响强度的全局默认；老版本 World 可能没有。 */
+    backGain?: number;
+    dereverbStrength?: number;
   };
   lastConvert: ConvertDone | null;
   lastCover: CoverDone | null;
@@ -271,6 +356,8 @@ interface VoiceRow {
   bin?: number | null;
   /** 分箱音高上限 Hz；未知为 null。 */
   f0Max?: number | null;
+  /** 自动定调表来源：实测缓存 / 内置兜底。 */
+  hoarseSource?: 'measured' | 'fallback';
 }
 
 /** 权重类型标签：360 bin 权重比上游默认的 256 bin 覆盖更高音域。 */
@@ -381,11 +468,11 @@ const servicePanel: WebUiPanel = {
     let state: PanelState | null = null;
     let expanded = false;
 
-    const call = async (method: string): Promise<void> => {
+    const call = async (method: string, args?: unknown[]): Promise<void> => {
       msg.textContent = '';
       msg.classList.remove('bad');
       try {
-        render(await ctx.invoke<PanelState>(method));
+        render(await ctx.invoke<PanelState>(method, args));
       } catch (err) {
         msg.textContent = errText(err);
         msg.classList.add('bad');
@@ -398,6 +485,8 @@ const servicePanel: WebUiPanel = {
     const weightsRow = row(sheet, ui, t.rowWeights);
     const uvrRow = row(sheet, ui, t.rowUvr);
     const melbandRow = row(sheet, ui, t.rowMelband);
+    const karaokeRow = row(sheet, ui, t.rowKaraoke);
+    const dereverbRow = row(sheet, ui, t.rowDereverb);
     const voiceRow = row(sheet, ui, t.rowVoice);
     const apiRow = row(sheet, ui, t.rowApi);
 
@@ -431,41 +520,56 @@ const servicePanel: WebUiPanel = {
       }, 150);
     });
 
-    // 高质量分离档：和默认模型一样有下载 / 取消 / 卸载与进度。
-    let melArmed = false;
-    const melbandDownload = ui.button(t.sepDownload, { size: 'sm', onClick: () => void call('downloadSeparator') });
-    const melbandCancel = ui.button(t.cancel, { size: 'sm', onClick: () => void call('cancelSeparator') });
-    const melbandRemove = ui.button(t.melbandUninstall, {
-      size: 'sm',
-      onClick: () => {
-        void (async () => {
-          if (!melArmed) {
-            melArmed = true;
-            msg.textContent = t.storeConfirmHint;
-            msg.classList.remove('bad');
-            melbandRemove.textContent = t.storeConfirm;
-            return;
-          }
-          melArmed = false;
-          melbandRemove.textContent = t.melbandUninstall;
-          try {
-            render(await ctx.invoke<PanelState>('removeSeparator'));
-            msg.textContent = t.storeRemoved;
-          } catch (err) {
-            msg.textContent = errText(err);
-            msg.classList.add('bad');
-          }
-        })();
-      },
-    });
-    melbandRow.acts.append(melbandDownload, melbandCancel, melbandRemove);
+    // 可选分离档（高质量 / 拆主唱 / 去混响）：各自有下载、取消、卸载与进度。
+    function weightControls(
+      id: 'melband' | 'karaoke' | 'dereverb',
+      uninstallLabel: string,
+    ): { download: HTMLButtonElement; cancel: HTMLButtonElement; remove: HTMLButtonElement; disarm: () => void } {
+      let armed = false;
+      const download = ui.button(t.sepDownload, { size: 'sm', onClick: () => void call('downloadSeparator', [id]) });
+      const cancel = ui.button(t.cancel, { size: 'sm', onClick: () => void call('cancelSeparator', [id]) });
+      const remove = ui.button(uninstallLabel, {
+        size: 'sm',
+        onClick: () => {
+          void (async () => {
+            if (!armed) {
+              armed = true;
+              msg.textContent = t.storeConfirmHint;
+              msg.classList.remove('bad');
+              remove.textContent = t.storeConfirm;
+              return;
+            }
+            armed = false;
+            remove.textContent = uninstallLabel;
+            try {
+              render(await ctx.invoke<PanelState>('removeSeparator', [id]));
+              msg.textContent = t.storeRemoved;
+            } catch (err) {
+              msg.textContent = errText(err);
+              msg.classList.add('bad');
+            }
+          })();
+        },
+      });
+      return { download, cancel, remove, disarm: () => { armed = false; remove.textContent = uninstallLabel; } };
+    }
+    const melbandActs = weightControls('melband', t.melbandUninstall);
+    melbandRow.acts.append(melbandActs.download, melbandActs.cancel, melbandActs.remove);
+    const karaokeActs = weightControls('karaoke', t.melbandUninstall);
+    karaokeRow.acts.append(karaokeActs.download, karaokeActs.cancel, karaokeActs.remove);
+    const dereverbActs = weightControls('dereverb', t.melbandUninstall);
+    dereverbRow.acts.append(dereverbActs.download, dereverbActs.cancel, dereverbActs.remove);
     const sepBar = ui.progress({ tone: 'warn' });
     sepBar.el.hidden = true;
+    const karaokeBar = ui.progress({ tone: 'warn' });
+    karaokeBar.el.hidden = true;
+    const dereverbBar = ui.progress({ tone: 'warn' });
+    dereverbBar.el.hidden = true;
 
     const uvr5Warn = ui.msgline(t.uvr5Off, true);
     const bar = ui.progress({ tone: 'warn' });
     bar.el.hidden = true;
-    sheet.append(sepBar.el, bar.el, uvr5Warn, ui.h('div', 'rvc-detail', t.sepHint), ui.h('div', 'rvc-detail', t.voiceNotice));
+    sheet.append(sepBar.el, karaokeBar.el, dereverbBar.el, bar.el, uvr5Warn, ui.h('div', 'rvc-detail', t.sepHint), ui.h('div', 'rvc-detail', t.voiceNotice));
 
     const installBtn = ui.button(t.install, { variant: 'primary', size: 'sm', onClick: () => void call('install') });
     const cancelBtn = ui.button(t.cancel, { size: 'sm', onClick: () => void call('cancel') });
@@ -558,6 +662,34 @@ const servicePanel: WebUiPanel = {
     ctx.root.append(sheet, acts, logToggle, log, store, msg);
     void loadStorage();
 
+    /** 可选分离权重行：标签、进度、按钮显隐都按任务状态更新。 */
+    function renderWeight(
+      target: { pill: HTMLSpanElement; detail: HTMLElement },
+      job: JobState,
+      actions: { download: HTMLButtonElement; cancel: HTMLButtonElement; remove: HTMLButtonElement; disarm: () => void },
+      progress: { el: HTMLElement; setValue: (done: number, total: number) => void },
+      line: (downloaded: boolean) => string,
+    ): void {
+      const ready = job.phase === 'ready';
+      setPill(
+        target.pill,
+        job.phase === 'working'
+          ? `${t.working} ${job.total ? `${Math.round((job.done ?? 0) / job.total * 100)}%` : ''}`
+          : t[phaseKey(job.phase)],
+        toneOf(job.phase),
+      );
+      target.detail.textContent = job.detail
+        ?? (job.phase === 'working'
+          ? `${ui.fmt.bytes(job.done)} / ${ui.fmt.bytes(job.total)}`
+          : line(ready));
+      actions.download.hidden = job.phase === 'working' || ready;
+      actions.cancel.hidden = job.phase !== 'working';
+      actions.remove.hidden = !ready;
+      if (!ready) actions.disarm();
+      progress.el.hidden = job.phase !== 'working';
+      if (job.phase === 'working') progress.setValue(job.done ?? 0, job.total || 1);
+    }
+
     function render(s: PanelState): void {
       state = s;
       if (s.volume != null && document.activeElement !== volumeInput) {
@@ -603,22 +735,12 @@ const servicePanel: WebUiPanel = {
       uvrRow.detail.textContent = bothReady
         ? t.sepBothDetail
         : s.uvr.detail ?? `${ui.fmt.bytes(s.uvr.done)} / ${ui.fmt.bytes(s.uvr.total)}`;
-      setPill(
-        melbandRow.pill,
-        s.melband.phase === 'working' ? `${t.working} ${s.melband.total ? `${Math.round((s.melband.done ?? 0) / s.melband.total * 100)}%` : ''}` : t[phaseKey(s.melband.phase)],
-        toneOf(s.melband.phase),
-      );
-      melbandRow.detail.textContent = s.melband.detail
-        ?? (highReady ? t.sepHighSize : `${ui.fmt.bytes(s.melband.done)} / ${ui.fmt.bytes(s.melband.total)}`);
-      melbandDownload.hidden = s.melband.phase === 'working' || highReady;
-      melbandCancel.hidden = s.melband.phase !== 'working';
-      melbandRemove.hidden = !highReady;
-      if (!highReady) {
-        melArmed = false;
-        melbandRemove.textContent = t.melbandUninstall;
-      }
-      sepBar.el.hidden = s.melband.phase !== 'working';
-      if (s.melband.phase === 'working') sepBar.setValue(s.melband.done ?? 0, s.melband.total || 1);
+      renderWeight(melbandRow, s.melband, melbandActs, sepBar,
+        (downloaded) => t.weightLine(downloaded, '871 MB', 'HuggingFace KimberleyJSN/melbandroformer'));
+      renderWeight(karaokeRow, s.karaoke, karaokeActs, karaokeBar,
+        (downloaded) => t.weightLine(downloaded, '195 MB', 'HuggingFace anvuew/karaoke_bs_roformer'));
+      renderWeight(dereverbRow, s.dereverb, dereverbActs, dereverbBar,
+        (downloaded) => t.weightLine(downloaded, '195 MB', 'ModelScope pymss-project'));
       const allReady = s.venv.phase === 'ready' && s.install.phase === 'ready';
       installBtn.textContent = allReady ? t.install : t.installSize(ui.fmt.bytes(s.install.total ?? 0));
       installBtn.disabled = busy || allReady;
@@ -677,14 +799,20 @@ const convertPanel: WebUiPanel = {
     indexRate.min = '0';
     indexRate.max = '1';
     indexRate.step = '0.05';
-    const protect = ui.input({ type: 'number', value: '0.33' });
+    const protect = ui.input({ type: 'number', value: '33' });
     protect.min = '0';
-    protect.max = '0.5';
-    protect.step = '0.01';
+    protect.max = '100';
+    protect.step = '1';
     const format = ui.select({ value: 'wav', options: [{ value: 'wav' }, { value: 'mp3' }] });
     const chunk = ui.select({
-      value: 'chunk',
-      options: [{ value: 'chunk', label: t.chunkSlice }, { value: 'full', label: t.chunkFull }],
+      value: 'silence',
+      options: [
+        { value: 'silence', label: t.chunkSilence },
+        { value: 'fixed', label: t.chunkFixed },
+        { value: 'full', label: t.chunkFull },
+      ],
+      // 三态是同一个设置：改了就写回配置，下次打开仍按这次的选择；旧 silenceChunk 不再读取。
+      onChange: (value) => void ctx.setConfig('world:rvc:advanced', { 'worlds.rvc.chunkMode': value }),
     });
 
     const knobs = ui.h('div', 'rvc-grid');
@@ -745,7 +873,7 @@ const convertPanel: WebUiPanel = {
         const d = s.defaults;
         pitch.value = String(d?.pitch ?? 0);
         indexRate.value = String(d?.indexRate ?? 0.3);
-        protect.value = String(d?.protect ?? 0.33);
+        protect.value = String(protectPercent(d?.protect));
       }
       if (!formatInitialized && s.defaults?.outputFormat) {
         formatInitialized = true;
@@ -780,9 +908,9 @@ const convertPanel: WebUiPanel = {
           voice: voiceSelect.value,
           pitch: Number(pitch.value),
           indexRate: Number(indexRate.value),
-          protect: Number(protect.value),
+          protect: protectValue(protect.value),
           format: format.value,
-          chunk: chunk.value === 'chunk',
+          chunkMode: chunk.value as RvcChunkMode,
         }]);
       } catch (err) {
         msg.textContent = errText(err);
@@ -859,6 +987,9 @@ const coverPanel: WebUiPanel = {
     ctx.own(disposable(() => { if (url) URL.revokeObjectURL(url); }));
 
     const sheet = ui.section(t.coverTitle, t.coverHint);
+    // 主表单是一个 .sectionhead；它自带的 margin 简写会盖掉宿主的自动水平边距，
+    // 加个类把它拉回居中，见 style.css。
+    sheet.classList.add('rvc-cover-main');
     // 整首歌几十 MB，走浏览器上传会撞到 World 的请求体上限（HTTP 413）。
     // 这里直接让宿主弹本机文件框，只把路径交给后端读取。
     const fileShell = ui.h('div', 'rvc-file');
@@ -906,25 +1037,67 @@ const coverPanel: WebUiPanel = {
     pitch.min = '-24';
     pitch.max = '24';
     pitch.step = '1';
+    // 自动定调与手动变调合成一个「音高」控件：两者显式互斥，自动时禁用数字输入。
+    const pitchMode = ui.select({
+      value: 'manual',
+      options: [{ value: 'manual', label: t.pitchModeManual }, { value: 'auto', label: t.pitchModeAuto }],
+      onChange: () => syncPitchMode(),
+    });
+    const pitchRow = ui.h('div', 'rvc-pitch-row');
+    pitchRow.append(pitch, pitchMode);
+    const pitchModeHint = ui.h('div', 'rvc-detail');
+    const syncPitchMode = (): void => {
+      const auto = pitchMode.value === 'auto';
+      const busy = state?.job?.phase === 'working';
+      // 原生 disabled 同时拦住上下键、滚轮与直接输入；class 只负责视觉。
+      const locked = pitchInputLocked(pitchMode.value as PitchMode, busy);
+      pitch.disabled = locked;
+      pitch.classList.toggle('is-disabled', locked);
+      const appliedAuto = state?.lastCover?.autoKey;
+      pitchModeHint.textContent = auto
+        ? appliedAuto?.applied
+          ? t.autoKeyLine(appliedAuto.key, appliedAuto.backingShift, appliedAuto.score)
+          : t.pitchAutoPending
+        : t.pitchManualPending;
+    };
     const indexRate = ui.input({ type: 'number', value: '0.3' });
     indexRate.min = '0';
     indexRate.max = '1';
     indexRate.step = '0.05';
-    const protect = ui.input({ type: 'number', value: '0.33' });
+    const protect = ui.input({ type: 'number', value: '33' });
     protect.min = '0';
-    protect.max = '0.5';
-    protect.step = '0.01';
+    protect.max = '100';
+    protect.step = '1';
     const chunk = ui.select({
-      value: 'chunk',
-      options: [{ value: 'chunk', label: t.chunkSlice }, { value: 'full', label: t.chunkFull }],
+      value: 'silence',
+      options: [
+        { value: 'silence', label: t.chunkSilence },
+        { value: 'fixed', label: t.chunkFixed },
+        { value: 'full', label: t.chunkFull },
+      ],
+      // 三态是同一个设置：改了就写回配置，下次打开仍按这次的选择；旧 silenceChunk 不再读取。
+      onChange: (value) => void ctx.setConfig('world:rvc:advanced', { 'worlds.rvc.chunkMode': value }),
     });
+    // 和声音量与去混响强度：本次请求级覆盖；首次翻唱写进 session.mix，重新混音可按请求再覆盖。
+    const backGain = slider(t.coverBackGain, 0, 1, 0.05);
+    const dereverbStrength = slider(t.coverDereverbStrength, 0, 1, 0.05);
+    setSlider(backGain, 0.4);
+    setSlider(dereverbStrength, 0.6);
     const inferKnobs = ui.h('div', 'rvc-grid');
     inferKnobs.append(
-      ui.field(t.pitch, pitch),
+      ui.field(t.pitchModeLabel, pitchRow),
       ui.field(t.indexRate, indexRate),
       ui.field(t.protect, protect),
-      ui.field(t.chunkMode, chunk),
+      backGain.field,
+      dereverbStrength.field,
     );
+    // 长音频收进「高级」折叠卡，主参数行只留每次都要调的变调/索引率/保护。
+    const advancedSheet = ui.foldSheet('rvc-cover-advanced', {
+      title: t.coverAdvancedTitle,
+      desc: t.coverAdvancedHint,
+      defaultOpen: false,
+    });
+    advancedSheet.body.append(ui.field(t.chunkMode, chunk));
     const paramHint = ui.h('div', 'rvc-detail');
     paramHint.hidden = true;
 
@@ -946,6 +1119,72 @@ const coverPanel: WebUiPanel = {
     });
     const sepLine = ui.h('div', 'rvc-detail');
     sepLine.hidden = true;
+    // 两个常用开关的「本次翻唱」覆盖值；设置页里的同名项是全局默认。
+    const splitLead = ui.h('input') as HTMLInputElement;
+    splitLead.type = 'checkbox';
+    const dereverb = ui.h('input') as HTMLInputElement;
+    dereverb.type = 'checkbox';
+    /** 胶囊开关：整块 label 都是点击区域，原生 checkbox 透明铺满并负责键盘操作。 */
+    const coverSwitch = (label: string, input: HTMLInputElement) => {
+      const item = ui.h('label', 'rvc-switch');
+      item.append(input, ui.h('span', 'rvc-switch-knob'), ui.h('span', 'rvc-switch-text', label));
+      return item;
+    };
+    const coverSwitches = ui.h('div', 'rvc-switches');
+    coverSwitches.append(
+      coverSwitch(t.coverSplitLead, splitLead),
+      coverSwitch(t.coverDereverb, dereverb),
+    );
+    splitLead.addEventListener('change', updateCoverButton);
+    dereverb.addEventListener('change', updateCoverButton);
+    // 从设置页搬来的两组请求级开关：初始值取配置，配置只作为请求没带时的缺省回落。
+    const breathGuard = ui.h('input') as HTMLInputElement;
+    breathGuard.type = 'checkbox';
+    const highGuard = ui.h('input') as HTMLInputElement;
+    highGuard.type = 'checkbox';
+    const f0OctaveFix = ui.h('input') as HTMLInputElement;
+    f0OctaveFix.type = 'checkbox';
+    const highRescue = ui.h('input') as HTMLInputElement;
+    highRescue.type = 'checkbox';
+    const protectSwitches = ui.h('div', 'rvc-switches');
+    protectSwitches.append(
+      coverSwitch(t.coverBreathGuard, breathGuard),
+      coverSwitch(t.coverHighGuard, highGuard),
+    );
+    const repairSwitches = ui.h('div', 'rvc-switches');
+    repairSwitches.append(
+      coverSwitch(t.coverF0OctaveFix, f0OctaveFix),
+      coverSwitch(t.coverHighRescue, highRescue),
+    );
+    advancedSheet.body.append(
+      ui.field(t.coverProtectGroup, protectSwitches),
+      ui.field(t.coverPitchFixGroup, repairSwitches),
+      ui.h('div', 'rvc-detail', t.coverGuardHint),
+    );
+    // 拨动即落盘：这些是「每次请求的意图」，单独存，刷新后按上次选择渲染。
+    const persistCoverToggles = (): void => {
+      void ctx.invoke('coverToggles', [{
+        breathGuard: breathGuard.checked,
+        highGuard: highGuard.checked,
+        f0OctaveFix: f0OctaveFix.checked,
+        highRescue: highRescue.checked,
+        splitLead: splitLead.checked,
+        dereverb: dereverb.checked,
+        pitchMode: pitchMode.value === 'auto' ? 'auto' : 'manual',
+        keepSource: keepSource.checked,
+        saveToLibrary: toLibrary.checked,
+      }]).catch(() => undefined);
+    };
+    for (const input of [breathGuard, highGuard, f0OctaveFix, highRescue]) {
+      input.addEventListener('change', () => {
+        updateCoverButton();
+        persistCoverToggles();
+      });
+    }
+    for (const input of [splitLead, dereverb, keepSource, toLibrary]) {
+      input.addEventListener('change', persistCoverToggles);
+    }
+    pitchMode.addEventListener('change', persistCoverToggles);
     const mixKnobs = ui.h('div', 'rvc-grid');
     mixKnobs.append(vocalGainDb.field, instGainDb.field, fadeIn.field, fadeOut.field, ui.field(t.format, mixFormat));
 
@@ -977,10 +1216,15 @@ const coverPanel: WebUiPanel = {
       ui.field(t.sepModel, sepTier),
       ui.h('div', 'rvc-detail', t.sepHint),
       sepLine,
+      coverSwitches,
+      ui.h('div', 'rvc-detail', t.coverSwitchHint),
       ui.h('div', 'rvc-detail', t.coverInferHint),
       inferKnobs,
+      pitchModeHint,
+      ui.h('div', 'rvc-detail', t.coverMixControlHint),
       paramHint,
       ui.h('div', 'rvc-detail', t.inferHint),
+      advancedSheet.el,
       acts,
       dirtyLine,
       mixBlock,
@@ -1037,10 +1281,43 @@ const coverPanel: WebUiPanel = {
     let previewTimer = 0;
     /** 段落列表的渲染键：数据没变就不重建 DOM，避免轮询打断正在编辑的参数。 */
     let segKey = '';
+    /** 两个列表各自的分页状态；只有数据变化时才回到第 1 页。 */
+    let segmentPage = 0;
     /** 音高体检数据（源人声不变，按会话缓存）与请求序号。 */
     let pitchData: PitchAnalysis | null = null;
     let pitchKey = '';
     let pitchSeq = 0;
+    let pitchPage = 0;
+    /** 音高编辑：逐帧 f0、未编辑的原始检测曲线、自动切出的音符、是否已保存/有改动，以及画线状态。 */
+    let editF0: number[] | null = null;
+    /** 原始检测曲线（`out/f0.csv`）：只用于「还原选中段」，编辑过程不覆盖它。 */
+    let editBase: number[] | null = null;
+    /** 磁盘上的基线：没保存过就是原始检测曲线，保存过就是编辑曲线；脏标记按它比较。 */
+    let editDisk: number[] | null = null;
+    let editNotes: PitchNote[] = [];
+    let editSaved = false;
+    let editDirty = false;
+    let editSeq = 0;
+    /** 自动保存状态：saving 覆盖 250ms 防抖等待与在途写入，failed 时状态可点重试。 */
+    let editSaveState: SaveStatus = 'idle';
+    let editSaveError: unknown = null;
+    /** 下一次写盘是「还原曲线」的 clear 还是普通保存。 */
+    let pendingClear = false;
+    /** 编辑操作栈：最多 20 步；自动保存成功后只更新磁盘基线，不清栈。 */
+    const undoStack = createCurveHistory();
+    let drawMode = false;
+    let painting = false;
+    /** 拖动选区/画线时可能一帧内触发多次重绘，用 rAF 合并。 */
+    let waveFullPending = false;
+    let waveRegionPending: { x1: number; x2: number } | null = null;
+    let waveBaseForced = false;
+    const waveScheduler = createFrameScheduler(() => flushWaveDraw());
+    /** 波形视窗（秒）；0..0 表示整首，画线模式下滚轮可缩放，退出时恢复整首。 */
+    let viewStart = 0;
+    let viewEnd = 0;
+    /** 波形静态层缓存：拖动选区时只合成底图 + 选区，不重画几百根竖条与音高曲线。 */
+    let waveBase: HTMLCanvasElement | null = null;
+    let waveBaseKey = '';
     /** A/B：当前音轨、正在载入的成品对、两个 object URL 与循环计时器。 */
     let abActive: 'A' | 'B' = 'A';
     let abKey = '';
@@ -1071,6 +1348,8 @@ const coverPanel: WebUiPanel = {
     // 选段重跑：波形上拖出 [a,b)，只重渲这一段，区间外样本保持不变。
     const waveSheet = ui.foldSheet('rvc-post-range', { title: t.rangeTitle, desc: t.rangeHint, defaultOpen: false });
     const canvas = ui.h('canvas', 'rvc-wave');
+    const waveAxis = ui.h('div', 'rvc-wave-axis');
+    waveAxis.hidden = true;
     const rangeLine = ui.h('div', 'rvc-detail');
     const rangePitch = ui.input({ value: '0' });
     rangePitch.type = 'number';
@@ -1082,24 +1361,203 @@ const coverPanel: WebUiPanel = {
     rangeIndex.min = '0';
     rangeIndex.max = '1';
     rangeIndex.step = '0.05';
-    const rangeProtect = ui.input({ value: '0.33' });
+    const rangeProtect = ui.input({ value: '33' });
     rangeProtect.type = 'number';
     rangeProtect.min = '0';
-    rangeProtect.max = '0.5';
-    rangeProtect.step = '0.01';
+    rangeProtect.max = '100';
+    rangeProtect.step = '1';
+    // 选段重跑的追踪器是请求级覆盖：默认跟随配置，只在这一次重跑里生效。
+    // 「不重新追踪」直接沿用当前编辑曲线，连检测器都不跑；没有编辑曲线时禁用。
+    const rangeF0 = ui.select({
+      value: 'rmvpe',
+      options: [
+        { value: 'rmvpe', label: t.f0TrackerRmvpe },
+        { value: 'sw2', label: t.f0TrackerSw2 },
+        { value: 'none', label: t.f0TrackerNone },
+      ],
+    });
+    const rangeF0None = rangeF0.querySelector?.('option[value="none"]') as HTMLOptionElement | null;
+    if (rangeF0None) {
+      rangeF0None.disabled = true;
+      rangeF0None.title = t.f0TrackerNoCurve;
+    }
+    const rangeTrackerLine = ui.h('div', 'rvc-detail', t.f0TrackerHint);
     const rangeKnobs = ui.h('div', 'rvc-grid');
-    rangeKnobs.append(ui.field(t.pitch, rangePitch), ui.field(t.indexRate, rangeIndex), ui.field(t.protect, rangeProtect));
+    rangeKnobs.append(
+      ui.field(t.pitch, rangePitch),
+      ui.field(t.indexRate, rangeIndex),
+      ui.field(t.protect, rangeProtect),
+      ui.field(t.f0Tracker, rangeF0),
+    );
     const rerunRangeBtn = ui.button(t.rangeRerun, { variant: 'primary', size: 'sm', onClick: () => void runRange() });
     const rangeRevertBtn = ui.button(t.rangeRevert, { size: 'sm', onClick: () => void revertLastRange() });
     rangeRevertBtn.disabled = true;
+    // 「还原选中段」只把选区内音高写回原始检测曲线；和下面的「还原曲线」整条丢弃区分开。
+    const restoreSelBtn = ui.button(t.pitchRestoreSelection, { size: 'sm', onClick: () => void restoreSelection() });
+    restoreSelBtn.disabled = true;
+    restoreSelBtn.title = t.pitchRestoreNeedSelection;
     const auditionBtn = ui.button(t.rangeAudition, { size: 'sm', onClick: () => void auditionRange() });
     const f0Btn = ui.button(t.exportF0, { size: 'sm', onClick: () => void exportF0() });
     const rangeActs = ui.actions();
-    rangeActs.append(rerunRangeBtn, rangeRevertBtn, auditionBtn, f0Btn);
+    rangeActs.append(rerunRangeBtn, rangeRevertBtn, restoreSelBtn, auditionBtn, f0Btn);
     // 音高体检：曲线与热力条画在同一个波形画布上，下面只列跑调区间。
     const pitchLine = ui.h('div', 'rvc-detail', t.pitchHint);
     const pitchList = ui.h('div', 'rvc-pitch-regions');
-    waveSheet.body.append(canvas, rangeLine, pitchLine, pitchList, rangeKnobs, rangeActs);
+    // 跑调区间默认收起：展开时它会占掉波形高度，动滑杆时就看不到上面的曲线了。
+    const pitchRegionsSheet = ui.foldSheet('rvc-pitch-regions', {
+      title: t.pitchRegions,
+      defaultOpen: false,
+    });
+    pitchRegionsSheet.body.append(pitchList);
+    // 音高编辑：自动切音符、按音符量化、选中段移调、手动画线；只保存编辑曲线。
+    const noteSelect = ui.select({ options: [], onChange: (value) => selectNote(Number(value)) });
+    const noteRow = ui.field(t.pitchNoteSelect, noteSelect);
+    // 三条都用翻唱页「和声音量 / 去混响强度」那套 .rvc-slider：
+    // 自绘轨道 + --rvc-fill，填充一直铺到两端，不再在 0 / 100 处留灰色空档。
+    const editCenter = slider(t.pitchCenter, 0, 1, 0.05, t.pitchPercentValue);
+    const editFlatten = slider(t.pitchFlatten, 0, 1, 0.05, t.pitchPercentValue);
+    setSlider(editCenter, 0);
+    setSlider(editFlatten, 0);
+    // 滑杆粗调（10 音分），旁边的数字框精确到 1 音分。
+    const editTranspose = slider(
+      t.pitchTranspose,
+      TRANSPOSE_CENTS_MIN,
+      TRANSPOSE_CENTS_MAX,
+      TRANSPOSE_CENTS_DRAG_STEP,
+      t.pitchCentsValue,
+    );
+    const editTransposeNumber = ui.input({ value: '0', cls: 'mono' });
+    editTransposeNumber.type = 'number';
+    editTransposeNumber.min = String(TRANSPOSE_CENTS_MIN);
+    editTransposeNumber.max = String(TRANSPOSE_CENTS_MAX);
+    editTransposeNumber.step = '1';
+    editTransposeNumber.setAttribute('aria-label', t.pitchCentsExact);
+    editTranspose.wrap.append(editTransposeNumber);
+    setSlider(editTranspose, 0);
+    // 读数用精确值覆盖：range 的 value 会按 10 音分步进取整，数字框输入 201 时也要显示 201。
+    const showTransposeCents = (value: number): void => {
+      editTranspose.input.value = String(value);
+      editTranspose.readout.textContent = t.pitchCentsValue(value);
+      syncSliderFill(editTranspose.input);
+    };
+    // 中点标记由 CSS 画在 50%；拖动经过中点附近时吸附到 0，键盘/数字输入仍可落到 1 音分。
+    editTranspose.input.classList.add('rvc-slider-center');
+    let transposeDragging = false;
+    const releaseTransposeDrag = (): void => { transposeDragging = false; };
+    editTranspose.input.addEventListener('pointerdown', () => { transposeDragging = true; });
+    editTranspose.input.addEventListener('pointerup', releaseTransposeDrag);
+    editTranspose.input.addEventListener('pointercancel', releaseTransposeDrag);
+    editTranspose.input.addEventListener('change', releaseTransposeDrag);
+    editTranspose.input.addEventListener('input', () => {
+      const raw = Number(editTranspose.input.value);
+      const next = transposeDragging ? snapTransposeCents(raw) : clampTransposeCents(raw);
+      showTransposeCents(next);
+      editTransposeNumber.value = String(next);
+    });
+    editTransposeNumber.addEventListener('input', () => {
+      const text = editTransposeNumber.value.trim();
+      if (!text || text === '-' || text === '+') return;
+      const value = Number(text);
+      if (!Number.isFinite(value)) return;
+      showTransposeCents(clampTransposeCents(value));
+    });
+    editTransposeNumber.addEventListener('change', () => {
+      const next = clampTransposeCents(Number(editTransposeNumber.value));
+      editTransposeNumber.value = String(next);
+      showTransposeCents(next);
+    });
+    const editGrid = ui.h('div', 'rvc-grid');
+    const controlWithHint = (field: HTMLElement, hint: string): HTMLElement => {
+      const box = ui.h('div', 'rvc-pitch-control');
+      box.append(field, ui.h('div', 'rvc-slider-hint', hint));
+      return box;
+    };
+    const transposeControl = controlWithHint(editTranspose.field, t.pitchTransposeHint);
+    // 移调一条占满整行：滑杆、音分/半音读数、精确数字框排在一起不挤。
+    transposeControl.classList.add('rvc-pitch-wide');
+    editGrid.append(
+      controlWithHint(editCenter.field, t.pitchCenterHint),
+      controlWithHint(editFlatten.field, t.pitchFlattenHint),
+      transposeControl,
+    );
+    const quantBtn = ui.button(t.pitchQuantize, { size: 'sm', onClick: () => void quantizeSelection() });
+    const transposeBtn = ui.button(t.pitchTransposeApply, { size: 'sm', onClick: () => void transposeSelection() });
+    const paintBtn = ui.button(t.pitchPaint, { size: 'sm', onClick: () => togglePaint() });
+    paintBtn.classList.add('rvc-paint-btn');
+    paintBtn.setAttribute('aria-pressed', 'false');
+    // 撤回：剪辑软件常见的 ↶，放在编辑操作行最左，紧凑但一眼能找到。
+    const undoBtn = ui.button('↶', { size: 'sm', onClick: () => undoEdit() });
+    undoBtn.classList.add('rvc-undo-btn');
+    undoBtn.setAttribute('aria-label', t.pitchUndo);
+    undoBtn.title = t.pitchUndoEmpty;
+    undoBtn.disabled = true;
+    // 自动保存状态：小字次要色，固定宽度（CSS 超长省略）避免状态切换时推挤旁边的按钮。
+    // 失败时整块可点，点击立即重试；其余状态只是提示。
+    const editSaveStatus = ui.h('span', 'rvc-save-status');
+    editSaveStatus.setAttribute('role', 'status');
+    editSaveStatus.setAttribute('aria-live', 'polite');
+    editSaveStatus.addEventListener('click', () => {
+      if (editSaveState !== 'failed') return;
+      void editSaver.flush();
+    });
+    editSaveStatus.addEventListener('keydown', (event) => {
+      if (editSaveState !== 'failed') return;
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      void editSaver.flush();
+    });
+    // 手动「保存曲线」已取消：每次编辑后防抖自动写盘，历史仍可一路撤回。
+    const editResetBtn = ui.button(t.pitchReset, { size: 'sm', onClick: () => void resetEditCurve() });
+    editResetBtn.title = t.pitchResetHint;
+    const editActs = ui.actions();
+    editActs.append(editSaveStatus, undoBtn, quantBtn, transposeBtn, paintBtn, editResetBtn);
+    /** 自动保存：写盘走异步 invoke，不阻塞画线与选区重绘；成功后只更新磁盘基线，不清撤回栈。 */
+    const editSaver = createAutoSaver({
+      delay: 250,
+      onStatus: (status, error) => {
+        editSaveState = status;
+        editSaveError = error ?? null;
+        // 失败时把编辑行也切成「未保存」，别让下面还写着「正在自动保存」。
+        if (status === 'failed') refreshEditLine();
+        else refreshSaveStatus();
+      },
+      write: async () => {
+        const id = selectedId;
+        if (!id || !editF0) return;
+        const clear = pendingClear;
+        const snapshot = editF0.slice();
+        await ctx.invoke('saveF0Edit', [id, clear ? { clear: true } : { f0: snapshot }]);
+        // 写盘期间切了会话：不改新会话的磁盘基线，也不覆盖状态。
+        if (selectedId !== id) return;
+        pendingClear = false;
+        if (clear) {
+          editSaved = false;
+          editDisk = editBase ? editBase.slice() : null;
+        } else {
+          editSaved = true;
+          // 写盘成功只更新磁盘基线；撤回栈保留，可以继续一路往回撤。
+          editDisk = snapshot;
+        }
+        editDirty = curveDirty(editF0, editDisk);
+        refreshEditLine();
+      },
+    });
+    ctx.own(disposable(() => editSaver.cancel()));
+    const editLine = ui.h('div', 'rvc-detail');
+    const editHint = ui.h('div', 'rvc-detail', t.pitchEditHint);
+    // 键盘快捷键只在这块编辑区（含波形画布）内生效，不抢页面其它地方的 Ctrl+Z。
+    const editArea = ui.h('div', 'rvc-pitch-edit');
+    editArea.append(canvas, waveAxis, rangeLine, pitchLine, pitchRegionsSheet.el, editHint, noteRow, editGrid, editActs, editLine);
+    // 画布默认不可聚焦；给 tabIndex 后点一下波形就能用 Ctrl+Z 撤回。
+    canvas.tabIndex = 0;
+    editArea.addEventListener('keydown', (event) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== 'z') return;
+      if (isTextEntryTarget(event.target instanceof HTMLElement ? event.target : null)) return;
+      event.preventDefault();
+      undoEdit();
+    });
+    waveSheet.body.append(editArea, rangeKnobs, rangeTrackerLine, rangeActs);
 
     // 一键母带：另存，不覆盖最近一次混音。
     const masterSheet = ui.foldSheet('rvc-post-master', { title: t.masterTitle, desc: t.masterHint, defaultOpen: false });
@@ -1330,11 +1788,19 @@ const coverPanel: WebUiPanel = {
     }
     for (const el of [chunk, voiceSelect, mixFormat]) el.addEventListener('change', updateCoverButton);
 
-    /** 一条 0..N 的滑杆，右侧显示当前值。 */
-    function slider(label: string, min: number, max: number, step: number): {
+    /** 一条 0..N 的滑杆，右侧显示当前值；`format` 可把内部值换成更易读的读数。 */
+    function slider(
+      label: string,
+      min: number,
+      max: number,
+      step: number,
+      format: (value: number) => string = (value) => String(value),
+    ): {
       input: HTMLInputElement;
       field: HTMLLabelElement;
       update: () => void;
+      wrap: HTMLDivElement;
+      readout: HTMLSpanElement;
     } {
       const input = ui.input({ value: '0' });
       input.type = 'range';
@@ -1345,12 +1811,12 @@ const coverPanel: WebUiPanel = {
       const wrap = ui.h('div', 'rvc-slider');
       wrap.append(input, readout);
       const update = (): void => {
-        readout.textContent = String(Number(input.value));
+        readout.textContent = format(Number(input.value));
         syncSliderFill(input);
       };
       input.addEventListener('input', update);
       update();
-      return { input, field: ui.field(label, wrap), update };
+      return { input, field: ui.field(label, wrap), update, wrap, readout };
     }
 
     function setSlider(s: { input: HTMLInputElement; update: () => void }, value: number): void {
@@ -1377,8 +1843,9 @@ const coverPanel: WebUiPanel = {
       return {
         pitch: Number(pitch.value),
         indexRate: Number(indexRate.value),
-        protect: Number(protect.value),
-        chunk: chunk.value !== 'full',
+        protect: protectValue(protect.value),
+        chunkMode: chunk.value as RvcChunkMode,
+        autoKey: pitchMode.value === 'auto',
         voice: voiceSelect.value || state?.defaultVoice || '',
         vocalGainDb: Number(vocalGainDb.input.value),
         instGainDb: Number(instGainDb.input.value),
@@ -1386,6 +1853,12 @@ const coverPanel: WebUiPanel = {
         fadeOutSec: Number(fadeOut.input.value),
         format: mixFormat.value,
         withBgm: bgmMode.value !== 'clean',
+        backGain: Number(backGain.input.value),
+        dereverbStrength: Number(dereverbStrength.input.value),
+        breathGuard: breathGuard.checked,
+        highGuard: highGuard.checked,
+        f0OctaveFix: f0OctaveFix.checked,
+        highRescue: highRescue.checked,
       };
     }
 
@@ -1399,7 +1872,10 @@ const coverPanel: WebUiPanel = {
         pitch: defaults.pitch,
         indexRate: defaults.indexRate,
         protect: defaults.protect,
-        chunk: defaults.chunk,
+        chunkMode: defaults.chunkMode ?? (defaults.chunk === false ? 'full' : 'fixed'),
+        autoKey: state?.defaults?.pitchMode
+          ? state.defaults.pitchMode === 'auto'
+          : state?.defaults?.autoKey === true,
         voice: voiceSelect.value || state?.defaultVoice || session.engine.voice,
         vocalGainDb: session.mix.vocalGainDb,
         instGainDb: session.mix.instGainDb,
@@ -1407,6 +1883,12 @@ const coverPanel: WebUiPanel = {
         fadeOutSec: session.mix.fadeOutSec,
         format: lastFormatOf(session),
         withBgm: session.mix.withBgm !== false,
+        backGain: session.mix.backGain ?? state?.defaults?.backGain ?? 0.4,
+        dereverbStrength: session.mix.dereverbStrength ?? state?.defaults?.dereverbStrength ?? 0.6,
+        breathGuard: state?.defaults?.breathGuard !== false,
+        highGuard: state?.defaults?.highGuard !== false,
+        f0OctaveFix: state?.defaults?.f0OctaveFix === true,
+        highRescue: state?.defaults?.highRescue === true,
       };
     }
 
@@ -1599,6 +2081,12 @@ const coverPanel: WebUiPanel = {
       biliBtn.disabled = busy || !state?.ready || !state?.uvr5;
       biliQuery.disabled = busy;
       biliKind.disabled = busy;
+      // 和声只在拆主唱时有意义；去混响强度在关闭时无效，且纯重混路径不参与。
+      backGain.input.disabled = busy || !splitLead.checked;
+      backGain.field.title = splitLead.checked ? '' : t.coverBackGainOff;
+      dereverbStrength.input.disabled = busy || !dereverb.checked;
+      dereverbStrength.field.title = dereverb.checked ? '' : t.coverDereverbOff;
+      dereverbStrength.field.hidden = action === 'remix';
     }
 
     /** 每次搜索都列候选：按相似度排序，用户点哪首就只跑哪首。 */
@@ -1649,7 +2137,8 @@ const coverPanel: WebUiPanel = {
             return;
           }
           // 每次搜索都列候选（按相似度排序），不再自动挑第一条直接跑几分钟。
-          biliLine.textContent = r.confident ? t.biliPickOne : t.biliLowConfidence(r.reason);
+          const diag = r.diag ? ` ${t.biliDiag({ tier: r.diag.tier, keyword: r.diag.keyword, filtered: r.diag.filtered })}` : '';
+          biliLine.textContent = `${r.confident ? t.biliPickOne : t.biliLowConfidence(r.reason)}${diag}`;
           biliLine.classList.toggle('bad', !r.confident);
           renderBiliCandidates(r);
           biliBtn.disabled = false;
@@ -1676,10 +2165,19 @@ const coverPanel: WebUiPanel = {
           protect: params.protect,
           vocalGain: params.vocalGainDb,
           format: params.format,
-          chunk: params.chunk,
+          chunkMode: params.chunkMode,
           keepSource: keepSource.checked,
           toLibrary: toLibrary.checked,
           candidates: picked.slice(0, 5),
+          splitLead: splitLead.checked,
+          dereverb: dereverb.checked,
+          autoKey: pitchMode.value === 'auto',
+          backGain: Number(backGain.input.value),
+          dereverbStrength: Number(dereverbStrength.input.value),
+          breathGuard: breathGuard.checked,
+          highGuard: highGuard.checked,
+          f0OctaveFix: f0OctaveFix.checked,
+          highRescue: highRescue.checked,
         }]);
       } catch (err) {
         msg.textContent = errText(err);
@@ -1730,7 +2228,6 @@ const coverPanel: WebUiPanel = {
       // 顶部参数等 refineState 回来再按会话回填（置空强制走一次回填）。
       appliedSessionId = '';
       void loadRefine(id);
-      sheet.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
 
     /** 会话里的「歌名」：优先原始上传 / B 站视频标题；老会话的 source.* 不算名字。 */
@@ -2246,13 +2743,15 @@ const coverPanel: WebUiPanel = {
         const defaults = session.converted.defaults;
         pitch.value = String(defaults.pitch);
         indexRate.value = String(defaults.indexRate);
-        protect.value = String(defaults.protect);
-        chunk.value = defaults.chunk ? 'chunk' : 'full';
+        protect.value = String(protectPercent(defaults.protect));
+        chunk.value = defaults.chunkMode ?? (defaults.chunk === false ? 'full' : 'fixed');
         voiceSelect.value = session.engine.voice || '';
         setSlider(vocalGainDb, session.mix.vocalGainDb);
         setSlider(instGainDb, session.mix.instGainDb);
         setSlider(fadeIn, session.mix.fadeInSec);
         setSlider(fadeOut, session.mix.fadeOutSec);
+        setSlider(backGain, session.mix.backGain ?? state?.defaults?.backGain ?? 0.4);
+        setSlider(dereverbStrength, session.mix.dereverbStrength ?? state?.defaults?.dereverbStrength ?? 0.6);
         mixFormat.value = lastFormatOf(session);
         bgmMode.value = session.mix.withBgm === false ? 'clean' : 'bgm';
         applied = appliedFromSession(session);
@@ -2267,6 +2766,8 @@ const coverPanel: WebUiPanel = {
           setSlider(instGainDb, session.mix.instGainDb);
           setSlider(fadeIn, session.mix.fadeInSec);
           setSlider(fadeOut, session.mix.fadeOutSec);
+          setSlider(backGain, session.mix.backGain ?? state?.defaults?.backGain ?? 0.4);
+          setSlider(dereverbStrength, session.mix.dereverbStrength ?? state?.defaults?.dereverbStrength ?? 0.6);
           bgmMode.value = session.mix.withBgm === false ? 'clean' : 'bgm';
         }
       }
@@ -2277,7 +2778,7 @@ const coverPanel: WebUiPanel = {
           rangeParamsKey = pk;
           rangePitch.value = String(defaults.pitch);
           rangeIndex.value = String(defaults.indexRate);
-          rangeProtect.value = String(defaults.protect);
+          rangeProtect.value = String(protectPercent(defaults.protect));
         }
       }
       if (selectedId && peaksKey !== selectedId) void loadPeaks(selectedId);
@@ -2288,6 +2789,28 @@ const coverPanel: WebUiPanel = {
         pitchLine.textContent = state?.ready ? t.pitchLoading : t.pitchNeedsReady;
         pitchList.textContent = '';
         masterLine.textContent = '';
+        editSeq += 1;
+        editF0 = null;
+        editBase = null;
+        editDisk = null;
+        editNotes = [];
+        editSaved = false;
+        editDirty = false;
+        editSaver.cancel();
+        editSaveState = 'idle';
+        editSaveError = null;
+        pendingClear = false;
+        undoStack.clear();
+        drawMode = false;
+        painting = false;
+        viewStart = 0;
+        viewEnd = 0;
+        paintBtn.textContent = t.pitchPaint;
+        paintBtn.classList.remove('is-active');
+        paintBtn.setAttribute('aria-pressed', 'false');
+        editHint.textContent = t.pitchEditHint;
+        canvas.style.cursor = '';
+        editLine.textContent = state?.ready ? t.pitchLoading : t.pitchNeedsReady;
         drawWave();
         if (state?.ready) void loadPitch(selectedId);
       }
@@ -2296,6 +2819,28 @@ const coverPanel: WebUiPanel = {
         peaksKey = '';
         selStart = 0;
         selEnd = 0;
+        editSeq += 1;
+        editF0 = null;
+        editBase = null;
+        editDisk = null;
+        editNotes = [];
+        editSaved = false;
+        editDirty = false;
+        editSaver.cancel();
+        editSaveState = 'idle';
+        editSaveError = null;
+        pendingClear = false;
+        undoStack.clear();
+        drawMode = false;
+        painting = false;
+        viewStart = 0;
+        viewEnd = 0;
+        paintBtn.textContent = t.pitchPaint;
+        paintBtn.classList.remove('is-active');
+        paintBtn.setAttribute('aria-pressed', 'false');
+        editHint.textContent = t.pitchEditHint;
+        canvas.style.cursor = '';
+        refreshEditLine();
         updateRangeLine();
         drawWave();
       }
@@ -2312,10 +2857,25 @@ const coverPanel: WebUiPanel = {
       rerunRangeBtn.disabled = busy || !session || !state?.ready;
       auditionBtn.disabled = busy || !session || !state?.ready;
       f0Btn.disabled = busy || !session || !state?.ready;
-      pitch.disabled = busy;
+      const editDisabled = busy || !session || !state?.ready || !editF0;
+      noteSelect.disabled = editDisabled;
+      editCenter.input.disabled = editDisabled;
+      editFlatten.input.disabled = editDisabled;
+      editTranspose.input.disabled = editDisabled;
+      editTransposeNumber.disabled = editDisabled;
+      quantBtn.disabled = editDisabled || !editNotes.length;
+      transposeBtn.disabled = editDisabled;
+      paintBtn.disabled = editDisabled;
+      syncUndoBtn();
+      editResetBtn.disabled = editDisabled || (!editSaved && !editDirty);
+      syncRestoreSelectionBtn();
+      // 音高框由自动/手动与忙闲共同决定；每次轮询都重算，避免把自动禁用覆盖掉。
+      syncPitchMode();
       indexRate.disabled = busy;
       protect.disabled = busy;
       chunk.disabled = busy;
+      backGain.input.disabled = busy;
+      dereverbStrength.input.disabled = busy;
       voiceSelect.disabled = busy;
       masterPreset.disabled = busy || !session;
       masterFormat.disabled = busy || !session;
@@ -2351,21 +2911,40 @@ const coverPanel: WebUiPanel = {
       updateCoverButton();
     }
 
-    /** 渲染 20 秒段落列表；每段带独立参数与重做/静音/还原/切分/合并。 */
-    function renderSegments(session: RefineSession | null, busy: boolean): void {
+    /** 上一页 / 页码 / 下一页；两个列表共用。 */
+    function pagerRow(
+      page: number,
+      pages: number,
+      total: number,
+      label: (page: number, pages: number, total: number) => string,
+      go: (page: number) => void,
+    ): HTMLElement {
+      const acts = ui.actions();
+      const prev = ui.button(t.libraryPrev, { size: 'sm', onClick: () => go(page - 1) });
+      prev.disabled = page <= 0;
+      const next = ui.button(t.libraryNext, { size: 'sm', onClick: () => go(page + 1) });
+      next.disabled = page >= pages - 1;
+      acts.append(prev, ui.h('span', 'rvc-detail', label(page + 1, pages, total)), next);
+      return acts;
+    }
+
+    /** 渲染 20 秒段落列表；每页 12 段，每段带独立参数与重做/静音/还原/切分/合并。 */
+    function renderSegments(session: RefineSession | null, busy: boolean, force = false): void {
       const segments = (session?.segments ?? []).filter((item) => item.kind === 'segment');
       const key = session
         ? `${session.id}:${JSON.stringify(segments.map((item) => [
             item.id, item.start, item.end, item.revision, item.params, item.muted, item.backup,
           ]))}`
         : '';
-      if (key === segKey) {
+      if (key === segKey && !force) {
         // 数据没变，只同步禁用状态（引擎就绪、任务进行中会变）。
         for (const el of Array.from(segmentList.querySelectorAll<HTMLButtonElement>('button[data-need-model]'))) {
           el.disabled = busy || !state?.ready;
         }
         return;
       }
+      // 数据变了才回到第 1 页；手动翻页或轮询重渲染都保留当前页。
+      if (key !== segKey) segmentPage = 0;
       segKey = key;
       segmentList.textContent = '';
       if (!segments.length) {
@@ -2373,7 +2952,9 @@ const coverPanel: WebUiPanel = {
         return;
       }
       segmentLine.textContent = t.segmentCutHint;
-      for (const segment of segments) {
+      const paged = paginate(segments, segmentPage, 12);
+      segmentPage = paged.page;
+      for (const segment of paged.items) {
         const head = ui.h('div', 'rvc-seg-head');
         head.append(
           ui.h('strong', '', segment.id),
@@ -2390,18 +2971,18 @@ const coverPanel: WebUiPanel = {
         rowIndex.min = '0';
         rowIndex.max = '1';
         rowIndex.step = '0.05';
-        const rowProtect = ui.input({ value: String(segment.params.protect) });
+        const rowProtect = ui.input({ value: String(protectPercent(segment.params.protect)) });
         rowProtect.type = 'number';
         rowProtect.min = '0';
-        rowProtect.max = '0.5';
-        rowProtect.step = '0.01';
+        rowProtect.max = '100';
+        rowProtect.step = '1';
         const rowKnobs = ui.h('div', 'rvc-grid');
         rowKnobs.append(ui.field(t.pitch, rowPitch), ui.field(t.indexRate, rowIndex), ui.field(t.protect, rowProtect));
 
         const redoBtn = ui.button(t.segmentRedo, {
           variant: 'primary', size: 'sm',
           onClick: () => void segmentAction('segmentRedo', segment, {
-            pitch: Number(rowPitch.value), indexRate: Number(rowIndex.value), protect: Number(rowProtect.value),
+            pitch: Number(rowPitch.value), indexRate: Number(rowIndex.value), protect: protectValue(rowProtect.value),
           }),
         });
         redoBtn.dataset.needModel = '1';
@@ -2437,6 +3018,10 @@ const coverPanel: WebUiPanel = {
         cutBtn.disabled = busy;
         mergeBtn.disabled = busy;
       }
+      segmentList.append(pagerRow(paged.page, paged.pages, segments.length, t.segmentPage, (page) => {
+        segmentPage = page;
+        renderSegments(currentSession, busy, true);
+      }));
     }
 
     /** 音高体检：首次要跑 RMVPE（几秒）；源人声不变，按会话缓存，不随重做失效。 */
@@ -2449,18 +3034,24 @@ const coverPanel: WebUiPanel = {
         if (seq !== pitchSeq) return;
         pitchData = r;
         pitchKey = id;
+        pitchPage = 0;
         if (r.voicedRatio <= 0) pitchLine.textContent = t.pitchNoVoice;
         else {
           pitchLine.textContent = [
             t.pitchSummary(Math.round(r.inTuneRatio * 100), r.regionCount),
             t.pitchMeta(r.tuningOffsetCents, r.thresholds.cents, Math.round((r.thresholds.minRegionFrames / r.frameRate) * 1000)),
+            ...(typeof r.measurableRatio === 'number'
+              ? [t.pitchMeasurable(Math.round(r.voicedRatio * 100), Math.round(r.measurableRatio * 100))]
+              : []),
           ].join(' · ');
         }
         renderPitchRegions();
         drawWave();
+        void loadEditCurve(id);
       } catch (err) {
         if (seq !== pitchSeq) return;
         pitchData = null;
+        pitchPage = 0;
         // 记住失败的会话，别让 3 秒轮询反复打同一个错误。
         pitchKey = id;
         pitchLine.textContent = t.pitchFailed(errText(err));
@@ -2475,8 +3066,9 @@ const coverPanel: WebUiPanel = {
         if (pitchData) pitchList.append(ui.h('div', 'rvc-detail', t.pitchEmpty));
         return;
       }
-      pitchList.append(ui.h('div', 'rvc-detail', t.pitchRegions));
-      for (const region of pitchData.regions.slice(0, 20)) {
+      const paged = paginate(pitchData.regions, pitchPage, 12);
+      pitchPage = paged.page;
+      for (const region of paged.items) {
         const row = ui.h('div', 'rvc-pitch-row');
         row.append(
           ui.h('span', '', t.pitchRegion(fmtSeconds(region.start), fmtSeconds(region.end), region.meanCents.toFixed(0))),
@@ -2484,8 +3076,13 @@ const coverPanel: WebUiPanel = {
         );
         pitchList.append(row);
       }
-      if (pitchData.regionCount > 20) {
-        pitchList.append(ui.h('div', 'rvc-detail', t.pitchMore(pitchData.regionCount - 20)));
+      pitchList.append(pagerRow(paged.page, paged.pages, pitchData.regions.length, t.pitchPage, (page) => {
+        pitchPage = page;
+        renderPitchRegions();
+      }));
+      // 体检只保留前 200 个区间；超出的部分没有数据可翻，沿用原来的「还有 N 处」提示。
+      if (pitchData.regionCount > pitchData.regions.length) {
+        pitchList.append(ui.h('div', 'rvc-detail', t.pitchMore(pitchData.regionCount - pitchData.regions.length)));
       }
     }
 
@@ -2497,9 +3094,339 @@ const coverPanel: WebUiPanel = {
       updateRangeLine();
       drawWave();
       msg.textContent = t.pitchJump;
-      // 折叠卡默认收起：先展开再滚过去，否则滚到的是一个看不见内容的标题。
+      // 折叠卡默认收起：只展开，不滚动页面；选中区间时保持当前滚动位置。
       (waveSheet.el as HTMLDetailsElement).open = true;
-      waveSheet.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+
+    /** 编辑范围：有波形选区就按选区，没选区就整首。 */
+    function editRange(): { from: number; to: number } {
+      const length = editF0?.length ?? 0;
+      if (!length) return { from: 0, to: 0 };
+      if (!peaks || selEnd - selStart < 0.05) return { from: 0, to: length };
+      return {
+        from: Math.max(0, Math.floor(selStart * 100)),
+        to: Math.min(length, Math.ceil(selEnd * 100)),
+      };
+    }
+
+    /** 波形上是否有可用的选区；「还原选中段」没有选区时必须禁用，不能退回整首。 */
+    function hasWaveSelection(): boolean {
+      return Boolean(peaks && selEnd - selStart >= 0.05);
+    }
+
+    /** 曲线改过之后重切音符，避免下一次量化把移调/画线结果按旧目标抹掉。 */
+    function syncNotes(): void {
+      if (editF0) editNotes = detectNotes(editF0);
+    }
+
+    /** 撤回按钮可用性：栈里还有操作、且当前不在跑任务。 */
+    function syncUndoBtn(): void {
+      undoBtn.disabled = !undoStack.canUndo || state?.job?.phase === 'working';
+      undoBtn.title = undoStack.canUndo ? t.pitchUndoHint : t.pitchUndoEmpty;
+    }
+
+    /** 把「操作前」的曲线记进撤回栈；自动保存不再清栈，可一路撤回。 */
+    function pushEditSnapshot(): void {
+      if (!editF0) return;
+      undoStack.push(editF0);
+      syncUndoBtn();
+    }
+
+    /**
+     * 编辑后统一收尾：脏标记按「当前曲线 vs 磁盘基线」重算，所以撤回回到磁盘状态时
+     * 会自然清掉脏标记；再刷新按钮与曲线，并请求一次防抖写入。
+     * `selectionOnly` 用于量化/移调/还原选中段这类只改选区内的操作，只合成选区那一段；
+     * `clearOnSave` 只给「还原曲线」用：下一次写盘走 clear，删掉 f0-edit.csv。
+     */
+    function markCurveChanged(selectionOnly = false, clearOnSave = false): void {
+      pendingClear = clearOnSave;
+      editDirty = curveDirty(editF0, editDisk);
+      refreshEditLine();
+      syncUndoBtn();
+      editSaver.request();
+      if (selectionOnly) scheduleSelectionDraw();
+      else drawWave();
+    }
+
+    /** 只重绘当前波形选区（CSS px）；没有选区或拿不到宽度时退化为整层重绘。 */
+    function scheduleSelectionDraw(): void {
+      if (!peaks || !hasWaveSelection()) {
+        drawWave();
+        return;
+      }
+      const width = canvas.getBoundingClientRect().width;
+      if (!(width > 0)) {
+        drawWave();
+        return;
+      }
+      const view = currentView();
+      // 编辑范围按帧取整，最多会比选区边界多一帧；按当前缩放的每帧像素数补边，
+      // 保证缩放很深时边界那一帧也能重绘到。
+      const pxPerFrame = width / Math.max(1e-6, (view.to - view.from) * 100);
+      const pad = Math.max(2, pxPerFrame * 2 + 2);
+      scheduleWaveRegion(viewX(selStart, width, view) - pad, viewX(selEnd, width, view) + pad);
+    }
+
+    /** 撤回上一个编辑操作；自动保存不清栈，可以连续撤回多步，每一步都会重新落盘。 */
+    function undoEdit(): void {
+      if (state?.job?.phase === 'working') return;
+      const previous = undoStack.undo();
+      if (!previous) {
+        syncUndoBtn();
+        return;
+      }
+      editF0 = previous;
+      syncNotes();
+      markCurveChanged();
+      syncRestoreSelectionBtn();
+      msg.textContent = t.pitchUndoDone;
+      msg.classList.remove('bad');
+    }
+
+    /** 自动保存状态三态：保存中… / 已保存 / 保存失败，点此重试；失败时附带错误原因。 */
+    function refreshSaveStatus(): void {
+      editSaveStatus.classList.toggle('is-failed', editSaveState === 'failed');
+      editSaveStatus.classList.toggle('is-saving', editSaveState === 'saving');
+      editSaveStatus.textContent = editSaveState === 'saving'
+        ? t.pitchSaveSaving
+        : editSaveState === 'failed'
+          ? t.pitchSaveFailed
+          : editSaveState === 'saved'
+            ? t.pitchSaveSaved
+            : '';
+      const retryable = editSaveState === 'failed';
+      editSaveStatus.tabIndex = retryable ? 0 : -1;
+      editSaveStatus.title = retryable
+        ? `${t.pitchSaveFailedHint}${editSaveError ? `（${errText(editSaveError)}）` : ''}`
+        : editSaveState === 'saving'
+          ? t.pitchSaveSavingHint
+          : '';
+    }
+
+    function refreshEditLine(): void {
+      const has = Boolean(editF0 && editF0.length);
+      if (has && editNotes.length) {        fillSelect(ui, noteSelect, editNotes.map((note, index) => ({
+          value: String(index),
+          label: t.pitchNoteLabel(fmtSeconds(note.startFrame / 100), fmtSeconds(note.endFrame / 100), note.targetMidi),
+        })));
+      } else {
+        fillSelect(ui, noteSelect, []);
+      }
+      if (!has) editLine.textContent = t.pitchEditNoData;
+      else if (editDirty) editLine.textContent = editSaveState === 'failed' ? t.pitchEditUnsaved : t.pitchEditDirty;
+      else editLine.textContent = t.pitchEditLoaded(editNotes.length, editSaved);
+      editLine.classList.toggle('bad', has && editDirty);
+      // 编辑优先：有编辑曲线时，换检测器也不会丢手动编辑，检测只补未编辑的帧；
+      // 「不重新追踪」需要一条可沿用的曲线，没有就禁用这个选项。
+      const hasCurve = editSaved || editDirty;
+      if (rangeF0None) rangeF0None.disabled = !hasCurve;
+      if (!hasCurve && rangeF0.value === 'none') rangeF0.value = 'rmvpe';
+      rangeF0.disabled = false;
+      rangeTrackerLine.textContent = hasCurve ? t.f0TrackerCurveHint : t.f0TrackerHint;
+      // 撤回/还原会立即改动脏标记；这里同步还原按钮与保存状态，避免要等下一次轮询。
+      const locked = state?.job?.phase === 'working' || !state?.ready || !selectedId || !has;
+      editResetBtn.disabled = locked || (!editSaved && !editDirty);
+      syncUndoBtn();
+      refreshSaveStatus();
+    }
+
+    /**
+     * 「还原选中段」的可用性：引擎就绪、已经载入原始检测曲线，且波形上真的有选区。
+     * 没有选区时保持禁用并通过 title 提示先选一段，避免悄悄退回整首。
+     */
+    function syncRestoreSelectionBtn(): void {
+      const busy = state?.job?.phase === 'working';
+      const hasSel = hasWaveSelection();
+      restoreSelBtn.disabled = !(selectedId && state?.ready && editF0 && editBase && !busy && hasSel);
+      restoreSelBtn.title = hasSel ? t.pitchRestoreHint : t.pitchRestoreNeedSelection;
+    }
+
+    /** 载入逐帧 f0（编辑过就是编辑版）与未编辑的原始检测曲线；不重建体检结果。 */
+    async function loadEditCurve(id: string): Promise<void> {
+      const seq = ++editSeq;
+      try {
+        const r = await ctx.invoke<{ frameRate: number; durationSec: number; f0: number[]; base?: number[]; edited: boolean }>('refineF0Edit', [id]);
+        if (seq !== editSeq) return;
+        editF0 = Array.isArray(r.f0) ? r.f0.slice() : [];
+        editBase = Array.isArray(r.base) ? r.base.slice() : editF0.slice();
+        editNotes = detectNotes(editF0);
+        editSaved = r.edited === true;
+        editDirty = false;
+        // 磁盘基线：保存过就是编辑曲线，否则是原始检测曲线；撤回后的脏标记按它比较。
+        editDisk = editSaved ? editF0.slice() : editBase.slice();
+        editSaveState = 'idle';
+        editSaveError = null;
+        pendingClear = false;
+        undoStack.clear();
+        refreshEditLine();
+        syncRestoreSelectionBtn();
+        drawWave();
+      } catch (err) {
+        if (seq !== editSeq) return;
+        editF0 = null;
+        editBase = null;
+        editDisk = null;
+        editNotes = [];
+        editSaved = false;
+        editDirty = false;
+        editSaveState = 'idle';
+        editSaveError = null;
+        pendingClear = false;
+        undoStack.clear();
+        editLine.textContent = t.pitchFailed(errText(err));
+        editLine.classList.add('bad');
+        syncUndoBtn();
+        refreshSaveStatus();
+        syncRestoreSelectionBtn();
+        drawWave();
+      }
+    }
+
+    function selectNote(index: number): void {
+      const note = editNotes[index];
+      if (!note || !peaks) return;
+      selStart = Math.max(0, Math.min(peaks.durationSec, note.startFrame / 100));
+      selEnd = Math.max(selStart, Math.min(peaks.durationSec, note.endFrame / 100));
+      updateRangeLine();
+      drawWave();
+      (waveSheet.el as HTMLDetailsElement).open = true;
+    }
+
+    function quantizeSelection(): void {
+      msg.textContent = '';
+      msg.classList.remove('bad');
+      if (!editF0 || !editNotes.length) { msg.textContent = t.pitchEditNoData; msg.classList.add('bad'); return; }
+      // 量化强度 0 是默认值：明确告诉用户这次不会改动，而不是点了没反应。
+      const centerValue = Number(editCenter.input.value);
+      if (!(centerValue > 0)) { msg.textContent = t.pitchCenterZero; return; }
+      const { from, to } = editRange();
+      const next = composeF0(editF0, editNotes, {
+        center: centerValue,
+        flatten: Number(editFlatten.input.value),
+        fromFrame: from,
+        toFrame: to,
+      });
+      pushEditSnapshot();
+      editF0 = next;
+      syncNotes();
+      markCurveChanged(true);
+    }
+
+    function transposeSelection(): void {
+      msg.textContent = '';
+      msg.classList.remove('bad');
+      if (!editF0) { msg.textContent = t.pitchEditNoData; msg.classList.add('bad'); return; }
+      // 数字框是精确值来源；滑杆只负责粗调，二者已双向同步。
+      const shift = clampTransposeCents(Number(editTransposeNumber.value));
+      if (shift === 0) return;
+      const { from, to } = editRange();
+      const next = transposeF0(editF0, shift, from, to);
+      pushEditSnapshot();
+      editF0 = next;
+      syncNotes();
+      markCurveChanged(true);
+    }
+
+    function togglePaint(): void {
+      if (!editF0) return;
+      drawMode = !drawMode;
+      paintBtn.textContent = drawMode ? t.pitchPaintOn : t.pitchPaint;
+      paintBtn.classList.toggle('is-active', drawMode);
+      paintBtn.setAttribute('aria-pressed', drawMode ? 'true' : 'false');
+      canvas.style.cursor = drawMode ? 'crosshair' : '';
+      editHint.textContent = drawMode ? t.pitchPaintActiveHint : t.pitchEditHint;
+      if (drawMode) {
+        (waveSheet.el as HTMLDetailsElement).open = true;
+      } else {
+        // 退出画线恢复整首视窗，避免缩放后没有明显的复位入口。
+        painting = false;
+        viewStart = 0;
+        viewEnd = 0;
+        drawWave(true);
+      }
+    }
+
+    /**
+     * 还原曲线：丢弃整条编辑曲线（所有段落）。有编辑时先二次确认；
+     * 磁盘上和本地都没有改动时直接提示，不弹窗。还原本身也进撤回栈，
+     * 确认后立即把内存曲线换回原始检测版，清空写盘由自动保存防抖完成。
+     */
+    async function resetEditCurve(): Promise<void> {
+      msg.textContent = '';
+      msg.classList.remove('bad');
+      if (!selectedId) return;
+      if (!editF0) { msg.textContent = t.pitchEditNoData; msg.classList.add('bad'); return; }
+      const edited = hasEditedCurve({
+        current: editF0,
+        base: editBase,
+        dirty: editDirty,
+        saved: editSaved,
+      });
+      if (!edited) {
+        msg.textContent = t.pitchResetNothing;
+        return;
+      }
+      const ok = await ui.confirm({
+        title: t.pitchResetConfirm,
+        body: t.pitchResetConfirmBody,
+        danger: true,
+      });
+      if (!ok) return;
+      pushEditSnapshot();
+      editF0 = editBase ? editBase.slice() : editF0.map(() => 0);
+      editSaved = false;
+      syncNotes();
+      // 下一次自动保存走 clear：删掉 f0-edit.csv；写盘成功后磁盘基线才回到原始曲线。
+      markCurveChanged(false, true);
+      syncRestoreSelectionBtn();
+      msg.textContent = t.pitchResetDone;
+    }
+
+    /**
+     * 还原选中段：按帧把选区内的音高写回原始检测曲线（`out/f0.csv`），
+     * 选区外与清音帧都保持原样。改完由自动保存落盘，但仍要重跑才生效。
+     */
+    function restoreSelection(): void {
+      msg.textContent = '';
+      msg.classList.remove('bad');
+      if (!editF0 || !editBase) { msg.textContent = t.pitchEditNoData; msg.classList.add('bad'); return; }
+      if (!hasWaveSelection()) { msg.textContent = t.pitchRestoreNeedSelection; return; }
+      const { from, to } = editRange();
+      // 「这段没有改动过」始终对比磁盘上的原始检测曲线（editBase），
+      // 不是刚被自动保存更新过的 editDisk；否则每次都会误判成没改过。
+      const result = restoreF0Range(editF0, editBase, from, to);
+      if (!result.restored) { msg.textContent = t.pitchRestoreUnchanged; return; }
+      pushEditSnapshot();
+      editF0 = result.f0;
+      syncNotes();
+      markCurveChanged(true);
+      msg.textContent = t.pitchRestoreDone(result.restored);
+    }
+
+    /** 画线：把指针位置映射回 10 ms 帧与对数频率轴（与 drawPitch 同一套视窗坐标）。 */
+    function paintAt(event: PointerEvent): void {
+      if (!editF0 || !peaks) return;
+      const rect = canvas.getBoundingClientRect();
+      const duration = peaks.durationSec;
+      if (rect.width <= 0 || duration <= 0) return;
+      const view = currentView();
+      const time = Math.min(view.to, Math.max(view.from, timeAt(event)));
+      const frame = Math.round(time * 100);
+      const top = Math.max(1, rect.height * 0.86 - 8);
+      const ratio = Math.min(1, Math.max(0, (event.clientY - rect.top - 4) / top));
+      const lo = Math.log2(70);
+      const hi = Math.log2(1200);
+      const hz = 2 ** (lo + (1 - ratio) * (hi - lo));
+      editF0 = paintF0(editF0, frame - 1, frame + 2, hz);
+      // 画线只改这 3 帧：脏标记先置位（松手时再与磁盘基线精确比较），
+      // 重绘只合成底图里这一小段，不再每帧重建整块底图。
+      editDirty = true;
+      pendingClear = false;
+      // 每次移动都重置 250ms 防抖：拖动过程不每帧写盘，停顿或松手后才落盘。
+      editSaver.request();
+      const x1 = viewX((frame - 3) / 100, rect.width, view);
+      const x2 = viewX((frame + 4) / 100, rect.width, view);
+      scheduleWaveRegion(Math.min(x1, x2) - 2, Math.max(x1, x2) + 2);
     }
 
     // ---- A/B 试听 ----------------------------------------------------------
@@ -2739,6 +3666,20 @@ const coverPanel: WebUiPanel = {
         defaultsApplied = true;
         keepSource.checked = s.defaults.keepSource;
         toLibrary.checked = s.defaults.saveToLibrary;
+        splitLead.checked = s.defaults.splitLead === true;
+        dereverb.checked = s.defaults.dereverb === true;
+        pitchMode.value = s.defaults.pitchMode === 'auto' || s.defaults.pitchMode === 'manual'
+          ? s.defaults.pitchMode
+          : s.defaults.autoKey === true ? 'auto' : 'manual';
+        rangeF0.value = s.defaults.f0Method === 'sw2' ? 'sw2' : 'rmvpe';
+        breathGuard.checked = s.defaults.breathGuard !== false;
+        highGuard.checked = s.defaults.highGuard !== false;
+        f0OctaveFix.checked = s.defaults.f0OctaveFix === true;
+        highRescue.checked = s.defaults.highRescue === true;
+        syncPitchMode();
+        chunk.value = s.defaults.chunkMode ?? 'silence';
+        setSlider(backGain, s.defaults.backGain ?? 0.4);
+        setSlider(dereverbStrength, s.defaults.dereverbStrength ?? 0.6);
         biliKind.value = s.defaults.panelKind;
         bgmMode.value = s.defaults.panelKind === 'clean' ? 'clean' : 'bgm';
         if (s.defaults.outputFormat) {
@@ -2747,7 +3688,7 @@ const coverPanel: WebUiPanel = {
         }
         pitch.value = String(s.defaults.pitch ?? 0);
         indexRate.value = String(s.defaults.indexRate ?? 0.3);
-        protect.value = String(s.defaults.protect ?? 0.33);
+        protect.value = String(protectPercent(s.defaults.protect));
       }
       paramHint.hidden = !s.defaults;
       if (s.defaults) {
@@ -2823,13 +3764,22 @@ const coverPanel: WebUiPanel = {
           voice: voiceSelect.value,
           pitch: Number(pitch.value),
           indexRate: Number(indexRate.value),
-          protect: Number(protect.value),
+          protect: protectValue(protect.value),
           vocalGain: Number(vocalGainDb.input.value),
           format: mixFormat.value,
-          chunk: chunk.value === 'chunk',
+          chunkMode: chunk.value as RvcChunkMode,
           keepSource: keepSource.checked,
           toLibrary: toLibrary.checked,
           withBgm: bgmMode.value !== 'clean',
+          splitLead: splitLead.checked,
+          dereverb: dereverb.checked,
+          autoKey: pitchMode.value === 'auto',
+          backGain: Number(backGain.input.value),
+          dereverbStrength: Number(dereverbStrength.input.value),
+          breathGuard: breathGuard.checked,
+          highGuard: highGuard.checked,
+          f0OctaveFix: f0OctaveFix.checked,
+          highRescue: highRescue.checked,
         }]);
       } catch (err) {
         pendingApplied = null;
@@ -2857,7 +3807,7 @@ const coverPanel: WebUiPanel = {
       pendingApplied = currentParams();
       coverBtn.disabled = true;
       try {
-        await ctx.invoke('coverRerun', [selectedId, pendingApplied]);
+        await ctx.invoke('coverRerun', [selectedId, { ...pendingApplied, f0Edit: editSaved }]);
       } catch (err) {
         pendingApplied = null;
         msg.textContent = errText(err);
@@ -2884,6 +3834,8 @@ const coverPanel: WebUiPanel = {
           fadeOutSec: Number(fadeOut.input.value),
           format: mixFormat.value,
           withBgm: bgmMode.value !== 'clean',
+          backGain: Number(backGain.input.value),
+          dereverbStrength: Number(dereverbStrength.input.value),
         }]);
       } catch (err) {
         pendingApplied = null;
@@ -2942,62 +3894,239 @@ const coverPanel: WebUiPanel = {
       }
     }
 
-    /** 把 min/max 包络画成波形，并在选区上盖一层半透明块。 */
-    function drawWave(): void {
+    /** 当前波形视窗（秒）；未缩放时就是整首。 */
+    function currentView(): { from: number; to: number } {
+      const duration = peaks?.durationSec ?? 0;
+      if (!(duration > 0)) return { from: 0, to: 1 };
+      if (!(viewEnd > viewStart)) return { from: 0, to: duration };
+      const from = Math.max(0, Math.min(duration, viewStart));
+      const to = Math.max(from + 0.05, Math.min(duration, viewEnd));
+      return { from, to };
+    }
+
+    /** 波形下方的时间轴；拖动选区时只改这三行文字，不重绘 canvas。 */
+    function updateWaveAxis(view: { from: number; to: number }): void {
+      if (!peaks || !(peaks.durationSec > 0)) {
+        waveAxis.hidden = true;
+        waveAxis.textContent = '';
+        return;
+      }
+      waveAxis.hidden = false;
+      const ticks = waveAxisTicks(view.from, view.to, 3);
+      waveAxis.textContent = '';
+      for (const tick of ticks) waveAxis.append(ui.h('span', '', tick.label));
+    }
+
+    /** 请求一次重绘；同一帧里的多次调用由 rAF 合并，只画一次。 */
+    function drawWave(forceBase = false): void {
+      if (forceBase) waveBaseForced = true;
+      waveFullPending = true;
+      waveRegionPending = null;
+      waveScheduler.schedule();
+    }
+
+    /** 只重绘一段横向区域（CSS px）；结构性变化时自动退化为整幅重绘。 */
+    function scheduleWaveRegion(x1: number, x2: number): void {
+      if (waveFullPending || waveBaseForced) {
+        waveScheduler.schedule();
+        return;
+      }
+      waveRegionPending = waveRegionPending
+        ? { x1: Math.min(waveRegionPending.x1, x1), x2: Math.max(waveRegionPending.x2, x2) }
+        : { x1, x2 };
+      waveScheduler.schedule();
+    }
+
+    function flushWaveDraw(): void {
+      const forceBase = waveBaseForced;
+      waveBaseForced = false;
+      const full = waveFullPending;
+      const region = full ? null : waveRegionPending;
+      waveFullPending = false;
+      waveRegionPending = null;
+      drawWaveNow(forceBase, region);
+    }
+
+    /** 选区半透明块；整幅重绘与局部重绘共用。 */
+    function drawSelection(
+      paint: CanvasRenderingContext2D,
+      width: number,
+      height: number,
+      view: { from: number; to: number },
+    ): void {
+      if (!(peaks && peaks.durationSec > 0 && selEnd - selStart > 0.001)) return;
+      const x1 = viewX(selStart, width, view);
+      const x2 = viewX(selEnd, width, view);
+      paint.fillStyle = 'rgba(255,196,84,.28)';
+      paint.fillRect(x1, 0, Math.max(1, x2 - x1), height);
+      paint.strokeStyle = 'rgba(255,196,84,.9)';
+      paint.strokeRect(x1 + 0.5, 0.5, Math.max(1, x2 - x1 - 1), height - 1);
+    }
+
+    /**
+     * 编辑后的橙色曲线：从底图缓存里拆出来单独画，改曲线不再重建底图。
+     * `region`（设备像素）存在时只遍历这一段的帧，画线时是局部重绘的关键。
+     */
+    function drawEditCurve(
+      paint: CanvasRenderingContext2D,
+      width: number,
+      height: number,
+      view: { from: number; to: number },
+      region: { x1: number; x2: number } | null,
+    ): void {
+      if (!editF0 || !editF0.length || !(editDirty || editSaved)) return;
+      const stripTop = height * 0.86;
+      const lo = Math.log2(70);
+      const hi = Math.log2(1200);
+      const yOf = (hz: number): number => {
+        const v = Math.log2(Math.max(70, Math.min(1200, hz)));
+        return (1 - (v - lo) / (hi - lo)) * (stripTop - 8) + 4;
+      };
+      let from = 0;
+      let to = editF0.length;
+      if (region) {
+        const span = Math.max(1e-6, view.to - view.from);
+        const t1 = view.from + (region.x1 / Math.max(1, width)) * span;
+        const t2 = view.from + (region.x2 / Math.max(1, width)) * span;
+        from = Math.max(0, Math.floor(t1 * 100) - 3);
+        to = Math.min(editF0.length, Math.ceil(t2 * 100) + 3);
+      }
+      paint.strokeStyle = 'rgba(255,158,92,.95)';
+      paint.lineWidth = Math.max(1, window.devicePixelRatio || 1);
+      paint.beginPath();
+      let pen = false;
+      for (let index = from; index < to; index += 1) {
+        const value = editF0[index];
+        if (!(value > 0) || !Number.isFinite(value)) {
+          pen = false;
+          continue;
+        }
+        const x = viewX(index / 100, width, view);
+        if (x < 0 || x > width) {
+          pen = false;
+          continue;
+        }
+        const y = yOf(value);
+        if (pen) paint.lineTo(x, y);
+        else paint.moveTo(x, y);
+        pen = true;
+      }
+      paint.stroke();
+      paint.lineWidth = 1;
+    }
+
+    /**
+     * 合成一帧：底图缓存 + 选区 + 编辑曲线。
+     * 底图只在波形 / 体检 / 视窗 / 尺寸变化时重建；编辑与拖选只做合成，
+     * 画线时再进一步只合成变化的那一小段。
+     */
+    function drawWaveNow(forceBase: boolean, region: { x1: number; x2: number } | null): void {
       const rect = canvas.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
       const width = Math.max(1, Math.round((rect.width || 600) * dpr));
       const height = Math.max(1, Math.round((rect.height || 96) * dpr));
-      if (canvas.width !== width) canvas.width = width;
-      if (canvas.height !== height) canvas.height = height;
+      const resized = canvas.width !== width || canvas.height !== height;
+      if (resized) {
+        canvas.width = width;
+        canvas.height = height;
+      }
       const paint = canvas.getContext('2d');
       if (!paint) return;
-      paint.clearRect(0, 0, width, height);
-      const mid = height / 2;
-      paint.strokeStyle = 'rgba(127,127,127,.35)';
-      paint.beginPath();
-      paint.moveTo(0, mid);
-      paint.lineTo(width, mid);
-      paint.stroke();
-      if (!peaks || !peaks.max.length) return;
-      const count = peaks.max.length;
-      const bar = width / count;
-      paint.fillStyle = 'rgba(120,170,255,.75)';
-      for (let i = 0; i < count; i += 1) {
-        const high = Math.max(0, Math.min(1, peaks.max[i]));
-        const low = Math.max(-1, Math.min(0, peaks.min[i]));
-        const top = mid - high * mid * 0.92;
-        const bottom = mid - low * mid * 0.92;
-        paint.fillRect(i * bar, top, Math.max(1, bar * 0.9), Math.max(1, bottom - top));
+      const view = currentView();
+      // 底图只依赖波形、体检、视窗与尺寸，不再把编辑曲线算进 key；
+      // 否则每次改动都要重画整首的竖条、热力条与两条曲线。
+      const key = [
+        `${width}x${height}`, peaksKey, pitchKey,
+        `${view.from.toFixed(3)}:${view.to.toFixed(3)}`,
+        `${peaks?.durationSec ?? 0}:${peaks?.max.length ?? 0}`,
+      ].join('|');
+      if (!waveBase) waveBase = document.createElement('canvas');
+      if (waveBase.width !== width) waveBase.width = width;
+      if (waveBase.height !== height) waveBase.height = height;
+      const needBase = forceBase || resized || key !== waveBaseKey;
+      if (needBase) {
+        waveBaseKey = key;
+        const base = waveBase.getContext('2d');
+        if (base) {
+          base.clearRect(0, 0, width, height);
+          const mid = height / 2;
+          base.strokeStyle = 'rgba(127,127,127,.35)';
+          base.beginPath();
+          base.moveTo(0, mid);
+          base.lineTo(width, mid);
+          base.stroke();
+          if (peaks && peaks.max.length) {
+            const count = peaks.max.length;
+            base.fillStyle = 'rgba(120,170,255,.75)';
+            for (let i = 0; i < count; i += 1) {
+              // 逐桶按当前视窗换算：缩放后波形与音高、热力条共用同一套 x。
+              const slot = bucketRect(i, count, peaks.durationSec, width, view);
+              if (!slot) continue;
+              const high = Math.max(0, Math.min(1, peaks.max[i]));
+              const low = Math.max(-1, Math.min(0, peaks.min[i]));
+              const top = mid - high * mid * 0.92;
+              const bottom = mid - low * mid * 0.92;
+              base.fillRect(slot.x, top, Math.max(1, slot.width * 0.9), Math.max(1, bottom - top));
+            }
+            drawPitch(base, width, height, view);
+          }
+        }
       }
-      drawPitch(paint, width, height, peaks.durationSec);
-      if (peaks.durationSec > 0 && selEnd - selStart > 0.001) {
-        const x1 = (selStart / peaks.durationSec) * width;
-        const x2 = (selEnd / peaks.durationSec) * width;
-        paint.fillStyle = 'rgba(255,196,84,.28)';
-        paint.fillRect(x1, 0, Math.max(1, x2 - x1), height);
-        paint.strokeStyle = 'rgba(255,196,84,.9)';
-        paint.strokeRect(x1 + 0.5, 0.5, Math.max(1, x2 - x1 - 1), height - 1);
+      const regionPx = region
+        ? { x1: region.x1 * dpr, x2: region.x2 * dpr }
+        : null;
+      if (regionPx && !needBase) {
+        const x1 = Math.max(0, Math.floor(regionPx.x1) - 1);
+        const x2 = Math.min(width, Math.ceil(regionPx.x2) + 1);
+        if (x2 <= x1) {
+          updateWaveAxis(view);
+          return;
+        }
+        const w = x2 - x1;
+        paint.clearRect(x1, 0, w, height);
+        paint.drawImage(waveBase, x1, 0, w, height, x1, 0, w, height);
+        paint.save();
+        paint.beginPath();
+        paint.rect(x1, 0, w, height);
+        paint.clip();
+        drawSelection(paint, width, height, view);
+        drawEditCurve(paint, width, height, view, regionPx);
+        paint.restore();
+      } else {
+        paint.clearRect(0, 0, width, height);
+        paint.drawImage(waveBase, 0, 0);
+        drawSelection(paint, width, height, view);
+        drawEditCurve(paint, width, height, view, null);
       }
+      updateWaveAxis(view);
     }
 
     /**
      * 在波形上叠音高曲线（对数频率轴 70–1200 Hz）和底部偏差热力条。
      * 热力条颜色：|偏差| <15 绿、15–35 黄、≥35 红；跑调区间再盖一层红框。
      */
-    function drawPitch(paint: CanvasRenderingContext2D, width: number, height: number, duration: number): void {
-      if (!pitchData || !duration || !pitchData.curve.times.length) return;
+    function drawPitch(
+      paint: CanvasRenderingContext2D,
+      width: number,
+      height: number,
+      view: { from: number; to: number },
+    ): void {
+      if (!pitchData || !pitchData.curve.times.length) return;
       const { times, f0, cents } = pitchData.curve;
       const count = times.length;
-      const bucket = width / count;
       const stripTop = height * 0.86;
       const stripHeight = Math.max(2, height * 0.11);
       for (let i = 0; i < count; i += 1) {
         const value = cents[i];
         if (value === null) continue;
+        // 色块覆盖 [times[i], times[i+1])，两端都走 viewX：
+        // 缩放后位置与宽度一起伸缩，和波形、曲线、选区对齐。
+        const x1 = viewX(times[i], width, view);
+        const x2 = viewX(i + 1 < count ? times[i + 1] : pitchData.durationSec, width, view);
+        if (x2 < 0 || x1 > width) continue;
         const abs = Math.abs(value);
         paint.fillStyle = abs < 15 ? 'rgba(94,214,139,.55)' : abs < pitchData.thresholds.cents ? 'rgba(255,196,84,.6)' : 'rgba(255,96,96,.72)';
-        paint.fillRect(times[i] / duration * width, stripTop, Math.max(1, bucket), stripHeight);
+        paint.fillRect(x1, stripTop, Math.max(1, x2 - x1), stripHeight);
       }
 
       const lo = Math.log2(70);
@@ -3015,7 +4144,11 @@ const coverPanel: WebUiPanel = {
           pen = false;
           continue;
         }
-        const x = times[i] / duration * width;
+        const x = viewX(times[i], width, view);
+        if (x < 0 || x > width) {
+          pen = false;
+          continue;
+        }
         const y = yOf(f0[i]);
         if (pen) paint.lineTo(x, y);
         else paint.moveTo(x, y);
@@ -3024,8 +4157,8 @@ const coverPanel: WebUiPanel = {
       paint.stroke();
 
       for (const region of pitchData.regions) {
-        const x1 = Math.max(0, Math.min(width, region.start / duration * width));
-        const x2 = Math.max(0, Math.min(width, region.end / duration * width));
+        const x1 = Math.max(0, Math.min(width, viewX(region.start, width, view)));
+        const x2 = Math.max(0, Math.min(width, viewX(region.end, width, view)));
         if (x2 - x1 < 0.5) continue;
         paint.fillStyle = 'rgba(255,96,96,.13)';
         paint.fillRect(x1, 0, x2 - x1, height);
@@ -3036,6 +4169,8 @@ const coverPanel: WebUiPanel = {
     }
 
     function updateRangeLine(): void {
+      // 拖选会改选区，顺便刷新「还原选中段」的禁用状态与提示。
+      syncRestoreSelectionBtn();
       if (!selectedId) {
         rangeLine.textContent = t.rangeNoSession;
         return;
@@ -3076,16 +4211,27 @@ const coverPanel: WebUiPanel = {
 
     function timeAt(event: PointerEvent): number {
       const rect = canvas.getBoundingClientRect();
-      const duration = peaks?.durationSec ?? 0;
-      if (rect.width <= 0) return 0;
+      const view = currentView();
+      if (rect.width <= 0) return view.from;
       const ratio = (event.clientX - rect.left) / rect.width;
-      return Math.min(duration, Math.max(0, ratio * duration));
+      return Math.min(view.to, Math.max(view.from, view.from + ratio * (view.to - view.from)));
     }
 
     let dragging = false;
     let dragAnchor = 0;
     canvas.addEventListener('pointerdown', (event) => {
       if (!peaks) return;
+      // 让画布拿到焦点，Ctrl+Z 才能落在这块编辑区里。
+      canvas.focus({ preventScroll: true });
+      if (drawMode && editF0) {
+        painting = true;
+        // 一次拖动算一步：在下笔前记快照，pointermove 不再重复入栈。
+        pushEditSnapshot();
+        canvas.setPointerCapture(event.pointerId);
+        paintAt(event);
+        event.preventDefault();
+        return;
+      }
       dragging = true;
       dragAnchor = timeAt(event);
       selStart = dragAnchor;
@@ -3095,6 +4241,10 @@ const coverPanel: WebUiPanel = {
       drawWave();
     });
     canvas.addEventListener('pointermove', (event) => {
+      if (painting) {
+        paintAt(event);
+        return;
+      }
       if (!dragging) return;
       const now = timeAt(event);
       selStart = Math.min(dragAnchor, now);
@@ -3103,6 +4253,13 @@ const coverPanel: WebUiPanel = {
       drawWave();
     });
     canvas.addEventListener('pointerup', (event) => {
+      if (painting) {
+        painting = false;
+        // 松手后才重切音符并精确比较脏标记；拖动过程只做局部重绘。
+        syncNotes();
+        markCurveChanged();
+        return;
+      }
       if (!dragging) return;
       dragging = false;
       const now = timeAt(event);
@@ -3113,9 +4270,39 @@ const coverPanel: WebUiPanel = {
       updateRangeLine();
       drawWave();
     });
-    canvas.addEventListener('pointercancel', () => { dragging = false; });
-    window.addEventListener('resize', drawWave);
-    ctx.own(disposable(() => { window.removeEventListener('resize', drawWave); }));
+    canvas.addEventListener('pointercancel', () => {
+      const wasPainting = painting;
+      dragging = false;
+      painting = false;
+      if (wasPainting) {
+        syncNotes();
+        markCurveChanged();
+      }
+    });
+    // 滚轮只在指针位于波形区域内时接管：以指针为中心横向缩放，任何模式都能用；
+    // 指针离开画布就交还页面滚动（监听挂在画布上，不会抢页面其他区域的滚轮）。
+    canvas.addEventListener('wheel', (event) => {
+      if (!peaks) return;
+      const rect = canvas.getBoundingClientRect();
+      const duration = peaks.durationSec;
+      if (rect.width <= 0 || duration <= 0) return;
+      if (!wheelHitsWave(rect, event.clientX, event.clientY)) return;
+      event.preventDefault();
+      const ratio = (event.clientX - rect.left) / rect.width;
+      const next = zoomView(currentView(), ratio, event.deltaY < 0 ? 0.8 : 1.25, duration);
+      viewStart = next.from;
+      viewEnd = next.to;
+      drawWave(true);
+    }, { passive: false });
+    canvas.addEventListener('contextmenu', (event) => {
+      if (!drawMode) return;
+      event.preventDefault();
+      if (painting) painting = false;
+      togglePaint();
+    });
+    const onWaveResize = (): void => drawWave();
+    window.addEventListener('resize', onWaveResize);
+    ctx.own(disposable(() => { window.removeEventListener('resize', onWaveResize); }));
 
     /** 还原上一次选段重跑：有备份就逐样本写回，没有就提示先重跑。 */
     async function revertLastRange(): Promise<void> {
@@ -3146,19 +4333,43 @@ const coverPanel: WebUiPanel = {
       if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
       if (!peaks || selEnd - selStart < 0.05) { msg.textContent = t.rangeSelectFirst; msg.classList.add('bad'); return; }
+      const noRetrack = rangeF0.value === 'none';
+      if (noRetrack && !(editSaved || editDirty)) {
+        msg.textContent = t.f0TrackerNoCurve;
+        msg.classList.add('bad');
+        return;
+      }
       settledKey = '';
       mixLine.textContent = '';
       msg.textContent = t.rangeRunning;
       rerunRangeBtn.disabled = true;
       rangeRevertBtn.disabled = true;
       try {
+        // 沿用/保留编辑曲线时先把 250ms 防抖里的未写盘修改落盘，避免「内存里看着有、重跑却没用上」。
+        if (editDirty) {
+          await editSaver.flush();
+          if (editSaver.status === 'failed') {
+            msg.textContent = t.pitchSaveFailedHint;
+            msg.classList.add('bad');
+            rerunRangeBtn.disabled = !state?.ready;
+            return;
+          }
+        }
+        const useEditCurve = noRetrack || editSaved;
+        const f0Method = rangeF0.value === 'sw2' ? 'sw2' : noRetrack ? 'none' : 'rmvpe';
         await ctx.invoke('rangeConvert', [selectedId, {
           startSec: selStart,
           endSec: selEnd,
           pitch: Number(rangePitch.value),
           indexRate: Number(rangeIndex.value),
-          protect: Number(rangeProtect.value),
+          protect: protectValue(rangeProtect.value),
           format: mixFormat.value,
+          f0Edit: useEditCurve,
+          f0Method,
+          breathGuard: breathGuard.checked,
+          highGuard: highGuard.checked,
+          f0OctaveFix: f0OctaveFix.checked,
+          highRescue: highRescue.checked,
         }]);
         // 任务跑完后 settle() 会重读会话，届时这一段带 backup，「还原」自动亮起。
       } catch (err) {
@@ -3228,25 +4439,28 @@ const coverPanel: WebUiPanel = {
       previewTimer = requestAnimationFrame(tick);
     }
 
-    /** 用当前滑杆参数混一条临时成品（不写 outputs、不改会话）。 */
+    /** 用当前滑杆参数混一条临时成品，只播放选区；后端只回选区那一小段 WAV。 */
     async function auditionPreview(from: number, to: number): Promise<void> {
       msg.textContent = t.previewing;
-      const r = await ctx.invoke<JobResult>('refinePreview', [selectedId, {
+      // 这条接口回的是音频二进制（$binary），必须走 invokeBinary；按 JSON 解析会读到 RIFF 头。
+      const blob = await ctx.invokeBinary('refinePreview', [selectedId, {
+        startSec: from,
+        endSec: to,
         vocalGainDb: Number(vocalGainDb.input.value),
         instGainDb: Number(instGainDb.input.value),
         fadeInSec: Number(fadeIn.input.value),
         fadeOutSec: Number(fadeOut.input.value),
+        backGain: Number(backGain.input.value),
         format: 'wav',
       }]);
-      if (r.error || !r.base64) throw new Error(r.error ?? '没有拿到音频');
-      const blob = blobFromBase64(r.base64, r.mime ?? 'audio/wav');
       if (url) URL.revokeObjectURL(url);
       url = URL.createObjectURL(blob);
       audio.src = url;
       audio.hidden = false;
       msg.textContent = '';
-      if (audio.readyState >= 1) playWindow(from, to);
-      else audio.addEventListener('loadedmetadata', () => playWindow(from, to), { once: true });
+      const span = Math.max(0.05, to - from);
+      if (audio.readyState >= 1) playWindow(0, span);
+      else audio.addEventListener('loadedmetadata', () => playWindow(0, span), { once: true });
     }
 
     /** 用当前滑杆参数混出临时成品，只播放选区那一段。 */
@@ -3395,14 +4609,15 @@ const coverPanel: WebUiPanel = {
           ? `refine-${done.start.toFixed(1)}-${done.end.toFixed(1)}.${done.format}`
           : `refine.${mixFormat.value}`;
         dl.hidden = false;
+        const forced = done?.forcedFrames ?? 0;
         mixLine.textContent = done
-          ? t.rangeDone(
+          ? `${t.rangeDone(
               ui.fmt.duration(done.ms),
               ui.fmt.bytes(done.bytes),
               fmtSeconds(done.start),
               fmtSeconds(done.end),
               done.savedPath ?? r.savedPath ?? '',
-            )
+            )}${forced > 0 ? ` · ${t.rangeForcedKept(forced)}` : ''}`
           : '';
         // conv.wav 已经换过一段，波形要重新拉；选区保留，方便连续微调。
         peaksKey = '';
@@ -3447,6 +4662,7 @@ const coverPanel: WebUiPanel = {
         const stages = done.stages
           ? t.coverStages(
               ui.fmt.duration(done.stages.separate ?? 0),
+              done.dereverb ? ui.fmt.duration(done.stages.dereverb ?? 0) : '',
               ui.fmt.duration(done.stages.convert ?? 0),
               ui.fmt.duration(done.stages.mix ?? 0),
             )
@@ -3455,6 +4671,13 @@ const coverPanel: WebUiPanel = {
           t.coverDone(ui.fmt.duration(done.ms), ui.fmt.bytes(done.bytes), stages),
           done.separator === 'mel_band' ? t.sepUsedHigh : '',
           done.separatorNote ? t.sepFallback(done.separatorNote) : '',
+          typeof done.activeRatio === 'number' ? t.coverActive(Math.round(done.activeRatio * 100)) : '',
+          done.autoKey?.applied
+            ? t.autoKeyLine(done.autoKey.key, done.autoKey.backingShift, done.autoKey.score)
+            : '',
+          done.autoKey?.note ? t.autoKeyFailed(done.autoKey.note) : '',
+          done.dereverb ? t.dereverbUsed(done.dereverbStrength ?? 0.6, ui.fmt.duration(done.dereverbMs ?? 0)) : '',
+          done.dereverbNote ? t.dereverbFallback(done.dereverbNote) : '',
           done.peakScale !== undefined && done.peakScale < 1 ? t.peakScaled : '',
           done.library ? (done.library.duplicate
             ? t.libraryDuplicate(done.library.title)
@@ -3650,7 +4873,8 @@ const voicesPanel: WebUiPanel = {
         const binText = v.bin
           ? `${t.binLabel} ${v.bin} bin${v.f0Max ? ` · ≤${Math.round(v.f0Max)} Hz` : ''}`
           : t.binUnknown;
-        line.detail.textContent = [binText, ui.fmt.bytes(v.bytes), v.index ? t.indexHas(ui.fmt.bytes(v.index)) : t.indexNone].join(' · ');
+        const tableText = `${t.voicesTable}：${v.hoarseSource === 'measured' ? t.voicesTableMeasured : t.voicesTableFallback}`;
+        line.detail.textContent = [binText, tableText, ui.fmt.bytes(v.bytes), v.index ? t.indexHas(ui.fmt.bytes(v.index)) : t.indexNone].join(' · ');
         if (!using) line.acts.append(ui.button(t.setDefault, { size: 'sm', onClick: () => void useVoice(v.name) }));
         line.acts.append(ui.button(armedDelete === v.name ? t.confirmDelete : t.deleteVoice, {
           size: 'sm',
