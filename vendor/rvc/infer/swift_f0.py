@@ -34,11 +34,22 @@ class SwiftF0:
             options.intra_op_num_threads = int(threads)
         if not spin:
             options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        self.session = onnxruntime.InferenceSession(
-            model_path or MODEL_PATH,
-            options,
-            providers=["CPUExecutionProvider"],
-        )
+        path = model_path or MODEL_PATH
+        # 有 CUDA provider 就用显卡；建会话失败（缺 DLL / 算子不支持）退回 CPU，
+        # 音高跟踪不能因为快路径不可用就整次失败。
+        providers = ["CPUExecutionProvider"]
+        try:
+            if "CUDAExecutionProvider" in onnxruntime.get_available_providers():
+                providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        except Exception:
+            pass
+        try:
+            self.session = onnxruntime.InferenceSession(path, options, providers=providers)
+        except Exception:
+            self.session = onnxruntime.InferenceSession(
+                path, options, providers=["CPUExecutionProvider"]
+            )
+        self.provider = self.session.get_providers()[0]
 
     def _run(self, window, fmin, fmax):
         pitch, confidence = self.session.run(

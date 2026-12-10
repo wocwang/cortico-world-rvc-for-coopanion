@@ -65,7 +65,12 @@ def build_parser():
     parser.add_argument("--index-rate", type=float, default=0.75)
     parser.add_argument("--resample-sr", type=int, default=0)
     parser.add_argument("--rms-mix-rate", type=float, default=1.0)
-    parser.add_argument("--protect", type=float, default=0.33)
+    parser.add_argument(
+        "--protect",
+        type=float,
+        default=0.33,
+        help="0..1; higher keeps more original voiceless consonants (1 = unvoiced frames fully original)",
+    )
     parser.add_argument(
         "--format", dest="output_format", choices=sorted(OUTPUT_FORMATS)
     )
@@ -225,8 +230,8 @@ def main(argv=None):
         parser.error("--index-rate must be between 0 and 1")
     if not 0 <= args.rms_mix_rate <= 1:
         parser.error("--rms-mix-rate must be between 0 and 1")
-    if not 0 <= args.protect <= 0.5:
-        parser.error("--protect must be between 0 and 0.5")
+    if not 0 <= args.protect <= 1:
+        parser.error("--protect must be between 0 and 1")
     if args.resample_sr and args.resample_sr < 16000:
         parser.error("--resample-sr must be 0 or at least 16000")
 

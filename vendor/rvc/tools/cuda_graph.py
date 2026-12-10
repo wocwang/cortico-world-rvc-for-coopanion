@@ -1,7 +1,9 @@
+import gc
 import logging
 import os
 import threading
 import time
+import weakref
 from collections import OrderedDict
 
 import torch
@@ -11,8 +13,19 @@ logger = logging.getLogger(__name__)
 
 ENV_NAME = "RVC_CUDA_GRAPH"
 MAX_CACHE_ENV = "RVC_CUDA_GRAPH_MAX_CACHE"
+MAX_BYTES_ENV = "RVC_CUDA_GRAPH_MAX_MB"
+MIN_FREE_ENV = "RVC_CUDA_GRAPH_MIN_FREE_MB"
+# 12 GB 卡上实测：一张 20~40 秒切片的人声图 + 合成图，单张私有显存池能到 1 GB 以上。
+# 旧默认 8 张会把 9 GB 以上留在 CUDA Graph 私有池里，随后任何一次分配都会 OOM。
+# 现在每个 owner 只留 1 张，并在捕新图之前先释放旧图，避免「旧图 + 新图」同时占池。
+_DEFAULT_MAX_ENTRIES = 1
+_DEFAULT_MAX_MB = 1536
+_DEFAULT_MIN_FREE_MB = 3072
+
 _probe_lock = threading.Lock()
 _probe_result = None
+# 所有 owner 上的图缓存；请求结束后统一释放，避免私有池跨请求累积。
+_caches = weakref.WeakSet()
 
 
 def _device_type(device):
@@ -26,6 +39,38 @@ def _cuda_device(device):
     if parsed.index is None:
         parsed = torch.device("cuda", torch.cuda.current_device())
     return parsed
+
+
+def _env_int(name, default, minimum=0):
+    try:
+        return max(minimum, int(os.environ.get(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _free_bytes(device):
+    try:
+        return int(torch.cuda.mem_get_info(_cuda_device(device))[0])
+    except Exception:
+        return 0
+
+
+def _empty_cache():
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _is_oom(error):
+    try:
+        oom = getattr(torch.cuda, "OutOfMemoryError", None)
+        if oom is not None and isinstance(error, oom):
+            return True
+    except Exception:
+        pass
+    return "out of memory" in str(error).lower()
 
 
 def _clone_output(value):
@@ -123,12 +168,18 @@ class _CapturedCall:
                 output = function(*self.inputs)
         current.wait_stream(warmup)
         torch.cuda.synchronize(device)
+        del output
+        self.bytes = 0
+        free_before = _free_bytes(device)
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph), torch.no_grad():
             self.output = function(*self.inputs)
+        torch.cuda.synchronize(device)
+        free_after = _free_bytes(device)
+        # 图私有池不会出现在 torch.cuda.memory_allocated 里，只能用空闲显存的下降量估算。
+        self.bytes = max(0, free_before - free_after)
         self.capture_ms = (time.perf_counter() - started) * 1000.0
         self.done_event = None
-        del output
 
     def replay(self, inputs):
         with self.lock:
@@ -153,33 +204,126 @@ class _GraphCache:
         self.replay_count = 0
         self.fallback_count = 0
         self.eviction_count = 0
+        self.oom_count = 0
+        self.bytes = 0
         self.capture_ms = 0.0
+        _caches.add(self)
+
+    def _limits(self):
+        return (
+            _env_int(MAX_CACHE_ENV, _DEFAULT_MAX_ENTRIES, 1),
+            _env_int(MAX_BYTES_ENV, _DEFAULT_MAX_MB, 64) * 1024 * 1024,
+            _env_int(MIN_FREE_ENV, _DEFAULT_MIN_FREE_MB, 0) * 1024 * 1024,
+        )
+
+    def clear(self):
+        with self.lock:
+            self.entries.clear()
+            self.bytes = 0
+            self.failures.clear()
+        gc.collect()
+        _empty_cache()
+
+    def _run_eager(self, function, inputs):
+        """显存已经吃紧时的兜底：先跑 eager，失败再清空图池重试一次。"""
+        try:
+            return function(*inputs)
+        except Exception as error:
+            if not _is_oom(error):
+                raise
+            self.oom_count += 1
+            logger.warning("CUDA OOM in eager path; clearing CUDA graphs and retrying once")
+            self.clear()
+            return function(*inputs)
+
+    def _evict_before_capture(self):
+        """捕新图前先腾位置：否则旧图 + 新图的私有池会同时驻留，12 GB 卡照样会炸。"""
+        max_entries, _, _ = self._limits()
+        evicted = False
+        while len(self.entries) >= max_entries:
+            _signature, entry = self.entries.popitem(last=False)
+            self.bytes -= entry.bytes
+            self.eviction_count += 1
+            evicted = True
+        if evicted:
+            gc.collect()
+            _empty_cache()
+
+    def _evict(self):
+        max_entries, max_bytes, _ = self._limits()
+        evicted = False
+        # 至少保留刚捕获的这张（在末尾）；超预算的旧图先释放。
+        while len(self.entries) > 1 and (
+            len(self.entries) > max_entries or self.bytes > max_bytes
+        ):
+            _signature, entry = self.entries.popitem(last=False)
+            self.bytes -= entry.bytes
+            self.eviction_count += 1
+            evicted = True
+        if evicted:
+            gc.collect()
+            _empty_cache()
 
     def run(self, key, function, inputs):
         signature = key + tuple(_tensor_signature(value) for value in inputs)
+        _, max_bytes, min_free = self._limits()
         with self.lock:
             if signature in self.failures:
                 self.fallback_count += 1
-                return function(*inputs)
+                return self._run_eager(function, inputs)
             entry = self.entries.get(signature)
             if entry is None:
+                # 空闲显存不够就别再捕图：一张图动辄 1 GB，捕到一半必 OOM。
+                if free := _free_bytes(inputs[0].device):
+                    if free < min_free:
+                        self.fallback_count += 1
+                        return self._run_eager(function, inputs)
+                self._evict_before_capture()
                 try:
                     entry = _CapturedCall(function, inputs)
-                    self.entries[signature] = entry
-                    self.capture_count += 1
-                    self.capture_ms += entry.capture_ms
-                    max_entries = max(1, int(os.environ.get(MAX_CACHE_ENV, "8")))
-                    while len(self.entries) > max_entries:
-                        self.entries.popitem(last=False)
-                        self.eviction_count += 1
-                except Exception:
-                    self.failures.add(signature)
+                except Exception as error:
+                    if _is_oom(error):
+                        self.oom_count += 1
+                        logger.warning(
+                            "CUDA OOM while capturing %s; clearing graphs and using eager", key
+                        )
+                        self.clear()
+                    else:
+                        self.failures.add(signature)
+                        logger.exception(
+                            "CUDA Graph capture failed for %s; using eager", key
+                        )
                     self.fallback_count += 1
-                    logger.exception("CUDA Graph capture failed for %s; using eager", key)
-                    return function(*inputs)
+                    return self._run_eager(function, inputs)
+                self.entries[signature] = entry
+                self.bytes += entry.bytes
+                self.capture_count += 1
+                self.capture_ms += entry.capture_ms
+                # 单张图就超过整块预算：不值得缓存，立即释放后走 eager，避免把卡吃满。
+                if entry.bytes > max_bytes:
+                    removed = self.entries.pop(signature, None)
+                    if removed is not None:
+                        self.bytes -= removed.bytes
+                    self.fallback_count += 1
+                    gc.collect()
+                    _empty_cache()
+                    return self._run_eager(function, inputs)
+                self._evict()
             else:
                 self.entries.move_to_end(signature)
-        output = entry.replay(inputs)
+        try:
+            output = entry.replay(inputs)
+        except Exception as error:
+            if not _is_oom(error):
+                raise
+            self.oom_count += 1
+            logger.warning("CUDA OOM while replaying %s; clearing graphs and using eager", key)
+            with self.lock:
+                removed = self.entries.pop(signature, None)
+                if removed is not None:
+                    self.bytes -= removed.bytes
+            self.clear()
+            return self._run_eager(function, inputs)
         with self.lock:
             self.replay_count += 1
         return output
@@ -198,9 +342,18 @@ def run_cuda_graph(owner, namespace, function, *inputs):
 def clear_cuda_graph_cache(owner):
     cache = getattr(owner, "_rvc_cuda_graph_cache", None)
     if cache is not None:
-        cache.entries.clear()
-        cache.failures.clear()
+        cache.clear()
         delattr(owner, "_rvc_cuda_graph_cache")
+
+
+def release_all_cuda_graphs():
+    """请求结束后释放所有图私有池；不销毁缓存对象，模型下次仍可重新捕获。"""
+    for cache in list(_caches):
+        try:
+            cache.clear()
+        except Exception:
+            logger.exception("failed to release CUDA graph cache")
+    _empty_cache()
 
 
 def get_cuda_graph_stats(owner):
@@ -213,6 +366,8 @@ def get_cuda_graph_stats(owner):
             "replays": 0,
             "fallbacks": 0,
             "evictions": 0,
+            "oom": 0,
+            "bytes": 0,
             "capture_ms": 0.0,
         }
     with cache.lock:
@@ -223,5 +378,7 @@ def get_cuda_graph_stats(owner):
             "replays": cache.replay_count,
             "fallbacks": cache.fallback_count,
             "evictions": cache.eviction_count,
+            "oom": cache.oom_count,
+            "bytes": cache.bytes,
             "capture_ms": cache.capture_ms,
         }

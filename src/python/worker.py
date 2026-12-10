@@ -14,6 +14,7 @@ stdout 只放协议行（原 fd 被 dup 出来单独写，其余输出统统改�
   {"op":"separate","id":2,"input":"song.wav","output":"vocals.wav"}
   {"op":"cover","id":3,"input":"song.mp3","output":"cover.wav","voice":"daifeiyu",
    "pitch":0,"indexRate":0.3,"protect":0.33,"format":"wav","vocalGain":0,
+   "dereverb":0,"dereverbStrength":0.6,"dereverbModel":"",
    "sessionDir":"<dataDir>/sessions/20261109-221501-a1b2"}
   {"op":"remix","id":4,"vocals":"conv.wav","inst":"inst.wav","output":"mix.wav",
    "format":"wav","vocalGain":0,"instGain":0,"fadeIn":0,"fadeOut":0,"rmsRatio":1.0}
@@ -32,7 +33,7 @@ stdout 只放协议行（原 fd 被 dup 出来单独写，其余输出统统改�
   {"type":"ready","device":"cuda:0","model":"daifeiyu","warn":null}
   {"type":"result","id":1,"ok":true,"ms":123,"sampleRate":40000}
   {"type":"result","id":3,"ok":true,"ms":12345,"sampleRate":44100,
-   "stages":{"separate":6800,"convert":7200,"mix":40},"peakScale":0.87,
+   "stages":{"separate":6800,"dereverb":0,"convert":7200,"mix":40},"peakScale":0.87,
    "inputPeak":0.91,"rmsRatio":1.23,"durationSec":213.4}
   {"type":"result","id":1,"ok":false,"kind":"decode|infer|param","error":"..."}
   {"type":"fatal","error":"..."}
@@ -54,6 +55,57 @@ def _is_foreign_tools(path: str, root: str) -> bool:
         return os.path.isdir(os.path.join(path, "tools")) and os.path.abspath(path) != root
     except OSError:
         return False
+
+
+def union_guard_weights(high_w, breath_w):
+    """气声/高音幻觉两个 mask 的并集：`1-(1-h)(1-b)`，任一侧为 None 时用另一侧。"""
+    import numpy as np
+
+    if high_w is None:
+        return breath_w
+    if breath_w is None:
+        return high_w
+    n = min(len(high_w), len(breath_w))
+    h = np.asarray(high_w[:n], dtype=np.float32)
+    b = np.asarray(breath_w[:n], dtype=np.float32)
+    return (1.0 - (1.0 - h) * (1.0 - b)).astype(np.float32)
+
+
+def blend_guard(conv, dry, weights, integer):
+    """按权重把干声混回输出；权重是逐采样 0..1。"""
+    import numpy as np
+
+    data = np.asarray(conv, dtype=np.float32)
+    mixed = data.copy()
+    n = min(mixed.size, len(dry), len(weights))
+    if n > 0:
+        w = np.asarray(weights[:n], dtype=np.float32)
+        d = np.asarray(dry[:n], dtype=np.float32)
+        mixed[:n] = data[:n] * (1.0 - w) + d * w
+    if integer:
+        return (np.clip(mixed, -1.0, 1.0) * 32767.0).astype(np.int16)
+    return mixed
+
+
+def first_guard_pass(conv, dry, high_w, integer):
+    """高音幻觉 mask 的第一段混合；返回 `(量化后的输出或 None, 气声 mask 的判断基准)`。
+
+    整数输出与旧版一致：先量化回 int16，再除以 32768 作为气声判断的中间信号。
+    """
+    import numpy as np
+
+    if high_w is None:
+        return None, np.asarray(conv, dtype=np.float32)
+    mixed = blend_guard(conv, dry, high_w, integer)
+    basis = mixed.astype(np.float32) / 32768.0 if integer else mixed
+    return mixed, basis
+
+
+def second_guard_pass(intermediate, dry, breath_w, integer):
+    """气声 mask 的第二段混合；没有气声 mask 时原样返回。"""
+    if breath_w is None:
+        return intermediate
+    return blend_guard(intermediate, dry, breath_w, integer)
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +308,32 @@ def _env_switch(name: str, default: str = "1") -> bool:
     return (os.environ.get(name) or default).strip().lower() not in ("0", "off", "false", "no")
 
 
+F0_METHODS = ("pm", "rmvpe", "hy2", "swift", "sw2")
+
+
+def _normalize_f0_method(value) -> str:
+    method = str(value or "").strip().lower()
+    return method if method in F0_METHODS else ""
+
+
+def _pick_request_f0_method(value, fallback: str) -> str:
+    """请求里的跟踪器：`none` 是独立语义（沿用曲线、不检测），不参与检测器归一化。"""
+    method = str(value or "").strip().lower()
+    if method == "none":
+        return "none"
+    return _normalize_f0_method(method) or fallback
+
+
+def _req_switch(req: dict, key: str, env_name: str, default: str = "1") -> bool:
+    """请求参数优先；请求没带时才回落到启动时的环境变量兜底。"""
+    value = req.get(key)
+    if value is None:
+        return _env_switch(env_name, default)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "off", "false", "no", "")
+    return bool(value)
+
+
 # 高音补救：模型在超出音域的段会整段掉八度（或唱到别的音），此时「降到音域内重唱、
 # 再用保共振峰的方式升回去」能保住音高正确。质量不如直接唱，但比整句错调/尖叫好。
 HIGH_RESCUE = _env_switch("RVC_HIGH_RESCUE")
@@ -263,6 +341,39 @@ RESCUE_FLOOR = float(os.environ.get("RVC_HIGH_RESCUE_FLOOR") or 800.0)
 RESCUE_ERR_ST = float(os.environ.get("RVC_HIGH_RESCUE_ERR") or 3.0)
 RESCUE_MIN_BAD = float(os.environ.get("RVC_HIGH_RESCUE_MIN") or 0.15)
 RESCUE_STEPS = max(1, int(float(os.environ.get("RVC_HIGH_RESCUE_STEPS") or 3)))
+
+
+def _rescue_stats(enabled=None, **overrides):
+    """高音补救统计：是否触发 / 是否采用 / 修复前后错音率 / 移调步数。"""
+    stats = {
+        "enabled": bool(HIGH_RESCUE if enabled is None else enabled),
+        "triggered": False,
+        "applied": False,
+        "badBefore": 0.0,
+        "badAfter": 0.0,
+        "totalFrames": 0,
+        "steps": int(RESCUE_STEPS),
+    }
+    stats.update(overrides)
+    return stats
+
+# A 组三项（默认全关；关闭时走原来的固定 20 s 分片与 RMVPE，输出不变）：
+#   RVC_SILENCE_CHUNK    按能量静音点找切点，找不到再退回固定 20 s。
+#   RVC_F0_OCTAVE_FIX    生成「只升不降」的八度修复曲线，并交给注入使用。
+SILENCE_CHUNK = _env_switch("RVC_SILENCE_CHUNK", "0")
+F0_OCTAVE_FIX = _env_switch("RVC_F0_OCTAVE_FIX", "0")
+
+
+def _request_f0_curve(req):
+    """请求里带的外部 f0 曲线（10 ms 一帧，Hz，0 = 清音）；没带或为空返回 None。"""
+    raw = req.get("f0Curve")
+    if not isinstance(raw, list) or not raw:
+        return None
+    import numpy as np
+
+    return np.asarray(raw, dtype=np.float64).reshape(-1)
+
+
 
 
 def _pitch_curve(samples, sample_rate):
@@ -297,6 +408,646 @@ def _high_error_ratio(src_f0, out_f0, pitch: int):
     ratio = np.maximum(got[mask] / np.maximum(expected[mask], 1e-6), 1e-6)
     steps = np.abs(12.0 * np.log2(ratio))
     return float((steps >= RESCUE_ERR_ST).mean()), total
+
+
+ACTIVE_FRAME_SECONDS = 0.1
+ACTIVE_DB_BELOW_P95 = 30.0
+
+
+def _active_ratio(audio, sample_rate: int = 44100):
+    """人声活跃占比：100 ms RMS ≥ 该轨 95 分位 − 30 dB 的帧占全曲比例。
+
+    只做体检提示，不参与门控。数据太短 / 全静音时返回 None。
+    """
+    import numpy as np
+
+    x = np.asarray(audio, dtype=np.float64)
+    if x.ndim > 1:
+        x = x.mean(axis=0)
+    x = x.reshape(-1)
+    win = max(1, int(round(ACTIVE_FRAME_SECONDS * sample_rate)))
+    frames = int(x.size) // win
+    if frames < 2:
+        return None
+    blocks = x[: frames * win].reshape(frames, win)
+    rms = np.sqrt(np.mean(blocks ** 2, axis=1) + 1e-12)
+    reference = float(np.percentile(rms, 95))
+    if reference <= 0:
+        return None
+    threshold = reference * (10.0 ** (-ACTIVE_DB_BELOW_P95 / 20.0))
+    return float(np.mean(rms >= threshold))
+
+
+# 拆主唱 / lead rescue（默认关闭拆主唱；rescue 随拆主唱自动启用，环境变量只用于调试关闭）。
+SPLIT_LEAD_DEFAULT = _env_switch("RVC_SPLIT_LEAD", "0")
+BACK_GAIN_DEFAULT = 0.4
+# 去混响：默认关；强度默认 60%（100% 会明显削掉气声和尾音）。环境变量只用于调试默认值。
+DEREVERB_DEFAULT = _env_switch("RVC_DEREVERB", "0")
+DEREVERB_STRENGTH_DEFAULT = 0.6
+LEAD_RESCUE = _env_switch("RVC_LEAD_RESCUE", "1")
+LEAD_RESCUE_LOSS_DB = 10.0
+LEAD_RESCUE_GAP_FRAMES = 4
+LEAD_RESCUE_MIN_SECONDS = 1.0
+LEAD_RESCUE_FADE_SECONDS = 0.05
+
+
+def _frame_rms_db(audio, sample_rate: int, win: int):
+    """按固定帧长算 RMS 电平（dB），多声道先平均。返回 (db, 帧数)。"""
+    import numpy as np
+
+    x = np.asarray(audio, dtype=np.float64)
+    if x.ndim > 1:
+        x = x.mean(axis=0)
+    x = x.reshape(-1)
+    frames = int(x.size) // win
+    if frames <= 0:
+        return np.zeros(0, dtype=np.float64), 0
+    blocks = x[: frames * win].reshape(frames, win)
+    rms = np.sqrt(np.mean(blocks ** 2, axis=1) + 1e-12)
+    return 20.0 * np.log10(rms + 1e-12), frames
+
+
+def _rescue_lead(lead, back, vocals, sample_rate: int = 44100):
+    """把「人声在唱但主唱丢失」的段用整条 vocals 补回，并把对应 back 静音。
+
+    判据：100 ms 一帧 RMS；vocals 的 p95 − 30 dB 以上算在唱；
+    lead 比 vocals 低 10 dB 以上算主唱丢失。间隔 ≤4 帧并段，并段后短于 1 s 不处理；
+    命中段边缘做 50 ms 线性淡入淡出。始终按整条轨的长度写回，不做最短轨截断。
+    """
+    import numpy as np
+
+    if not LEAD_RESCUE:
+        return lead, back, []
+
+    lead_arr = np.asarray(lead, dtype=np.float32)
+    back_arr = np.asarray(back, dtype=np.float32)
+    vocal_arr = np.asarray(vocals, dtype=np.float32)
+    if lead_arr.size == 0 or back_arr.size == 0 or vocal_arr.size == 0:
+        return lead, back, []
+
+    squeeze = lead_arr.ndim == 1
+    if squeeze:
+        lead_arr = lead_arr[None, :]
+        back_arr = back_arr[None, :]
+        vocal_arr = vocal_arr[None, :]
+
+    n = min(lead_arr.shape[1], back_arr.shape[1], vocal_arr.shape[1])
+    if n <= 0:
+        return lead, back, []
+    # 只把前 n 个样本用于判据；写回仍保留 lead/back 的完整长度，避免按最短轨砍尾。
+    lead_view = lead_arr[:, :n]
+    back_view = back_arr[:, :n]
+    vocal_view = vocal_arr[:, :n]
+
+    win = max(1, int(round(ACTIVE_FRAME_SECONDS * sample_rate)))
+    vocal_db, frames = _frame_rms_db(vocal_view, sample_rate, win)
+    lead_db, _ = _frame_rms_db(lead_view, sample_rate, win)
+    if frames < 2:
+        return lead, back, []
+
+    reference = float(np.percentile(vocal_db, 95))
+    if not np.isfinite(reference) or reference <= -100.0:
+        return lead, back, []
+
+    active = vocal_db >= reference - ACTIVE_DB_BELOW_P95
+    lost = (lead_db - vocal_db) < -LEAD_RESCUE_LOSS_DB
+    mask = active & lost
+
+    runs = []
+    start = None
+    for index, hit in enumerate(mask):
+        if hit and start is None:
+            start = index
+        elif not hit and start is not None:
+            runs.append([start, index])
+            start = None
+    if start is not None:
+        runs.append([start, frames])
+
+    merged = []
+    for run_start, run_end in runs:
+        if merged and run_start - merged[-1][1] <= LEAD_RESCUE_GAP_FRAMES:
+            merged[-1][1] = run_end
+        else:
+            merged.append([run_start, run_end])
+
+    min_samples = int(round(LEAD_RESCUE_MIN_SECONDS * sample_rate))
+    fade = max(1, int(round(LEAD_RESCUE_FADE_SECONDS * sample_rate)))
+    out_lead = lead_arr.copy()
+    out_back = back_arr.copy()
+    segments = []
+    for run_start, run_end in merged:
+        a = max(0, int(run_start) * win)
+        b = min(n, int(run_end) * win)
+        if b - a < min_samples:
+            continue
+        length = b - a
+        crossfade = min(fade, max(1, length // 2))
+        weight = np.ones(length, dtype=np.float64)
+        weight[:crossfade] = np.linspace(0.0, 1.0, crossfade, endpoint=False)
+        weight[-crossfade:] = np.linspace(1.0, 0.0, crossfade, endpoint=False)
+        out_lead[:, a:b] = lead_view[:, a:b] * (1.0 - weight) + vocal_view[:, a:b] * weight
+        out_back[:, a:b] = back_view[:, a:b] * (1.0 - weight)
+        segments.append((a / float(sample_rate), b / float(sample_rate)))
+
+    if not segments:
+        return lead, back, []
+    if squeeze:
+        return out_lead[0], out_back[0], segments
+    return out_lead, out_back, segments
+
+
+def _silence_chunk_cuts(
+    audio,
+    sample_rate: int = 16000,
+    target: float = 20.0,
+    max_len: float = 41.0,
+    min_len: float = 4.0,
+    search: float = 6.0,
+    silence_db: float = -34.0,
+):
+    """在目标切点附近找能量最低的静音段中心作为切点；找不到就退回固定长度。
+
+    返回绝对样本切点列表（不含 0 和结尾）。切点落在 10 ms 帧边界上，
+    这样后续交叉淡化与 f0 分片都按同一网格对齐。
+    """
+    import numpy as np
+
+    x = np.asarray(audio, dtype=np.float32).reshape(-1)
+    n = int(x.size)
+    target_n = int(round(target * sample_rate))
+    if n <= target_n:
+        return []
+    hop = 160
+    win = max(hop, int(round(0.02 * sample_rate)))
+    if n < win:
+        return []
+    frames = (n - win) // hop + 1
+    if frames < 4:
+        return []
+    # 10 ms 一格的短时 RMS，dBFS。
+    squares = np.concatenate(([0.0], np.cumsum(x.astype(np.float64) ** 2)))
+    starts = np.arange(frames, dtype=np.int64) * hop
+    rms = np.sqrt(np.maximum(squares[starts + win] - squares[starts], 0.0) / win)
+    level = 20.0 * np.log10(rms + 1e-9)
+    loud = float(np.percentile(level, 95))
+    threshold = max(-70.0, loud + silence_db)
+    min_n = max(1, int(round(min_len * sample_rate)))
+    max_n = max(min_n, int(round(max_len * sample_rate)))
+    search_n = max(0, int(round(search * sample_rate)))
+
+    cuts = []
+    start = 0
+    while n - start > target_n:
+        desired = start + target_n
+        # 离结尾不足一段最小值时把剩下的并进最后一片，别切出几百毫秒的尾巴。
+        if n - desired < min_n:
+            break
+        hi = min(n, start + max_n)
+        lo = max(start + min_n, desired - search_n)
+        if hi <= lo:
+            break
+        f_lo = max(0, lo // hop)
+        f_hi = min(frames, hi // hop + 1)
+        cut = min(desired, hi)
+        if f_hi > f_lo:
+            window = level[f_lo:f_hi]
+            idx = int(np.argmin(window))
+            if window[idx] <= threshold:
+                at = f_lo + idx
+                left = at
+                right = at
+                while left > f_lo and level[left - 1] <= threshold:
+                    left -= 1
+                while right + 1 < f_hi and level[right + 1] <= threshold:
+                    right += 1
+                cut = ((left + right) // 2) * hop
+                cut = max(start + min_n, min(cut, hi))
+        if cut <= start:
+            break
+        cuts.append(int(cut))
+        start = int(cut)
+    return cuts
+
+
+def _octave_st(f0):
+    """Hz → MIDI 半音（0 / 负值视为清音，返回 NaN）。"""
+    import numpy as np
+
+    x = np.asarray(f0, dtype=np.float64)
+    return np.where(x > 0, 69.0 + 12.0 * np.log2(np.where(x > 0, x, 1.0) / 440.0), np.nan)
+
+
+def _octave_low_is_lead(audio, raw):
+    """干声里低八度那个人本来就是主唱时，不要把他升上去。
+
+    按 RMVPE 测到的音高算奇数次谐波（f,3f,5f,7f）比偶数次强多少 dB；
+    每个音（音高连续、相邻差不到 7 个半音）取中位数，>= 0 dB 的整音标出来。
+    """
+    import librosa
+    import numpy as np
+
+    x = np.asarray(audio, dtype=np.float32).reshape(-1)
+    raw = np.asarray(raw, dtype=np.float64).reshape(-1)
+    n = int(raw.size)
+    out = np.zeros(n, dtype=bool)
+    if n < 8 or x.size < 160:
+        return out
+    try:
+        spec = np.abs(librosa.stft(x, n_fft=2048, hop_length=160)) ** 2
+    except Exception:
+        return out
+    m = min(n, spec.shape[1])
+    if m <= 0:
+        return out
+    odd_even = np.full(n, np.nan, dtype=np.float64)
+    voiced = np.flatnonzero(raw[:m] > 0)
+    if voiced.size:
+        bins = np.round(
+            raw[voiced, None] * np.arange(1, 9)[None, :] / (16000.0 / 2048.0)
+        ).astype(np.int64)
+        energy = sum(
+            spec[np.clip(bins + d, 0, spec.shape[0] - 1), voiced[:, None]]
+            for d in (-1, 0, 1)
+        )
+        odd_even[voiced] = 10.0 * np.log10(
+            (energy[:, 0::2].sum(axis=1) + 1e-12)
+            / (energy[:, 1::2].sum(axis=1) + 1e-12)
+        )
+    semis = _octave_st(raw)
+    j = 0
+    while j < n:
+        if np.isnan(semis[j]):
+            j += 1
+            continue
+        end = j
+        while (
+            end + 1 < n
+            and not np.isnan(semis[end + 1])
+            and abs(semis[end + 1] - semis[end]) < 7
+        ):
+            end += 1
+        values = odd_even[j : end + 1]
+        if np.any(~np.isnan(values)):
+            out[j : end + 1] = np.nanmedian(values) >= 0.0
+        j = end + 1
+    return out
+
+
+def _octave_window_rule(raw, allowed):
+    """窗口规则：0.5 s 内八度跳变 >= 2 次，且窗口里出现高一个八度的帧 → 整个音升。"""
+    import numpy as np
+
+    n = int(raw.size)
+    window = 25
+    semis = _octave_st(raw)
+    jump = np.zeros(n, dtype=bool)
+    jump[1:] = (
+        ~np.isnan(semis[1:])
+        & ~np.isnan(semis[:-1])
+        & (np.abs(semis[1:] - semis[:-1]) >= 9)
+        & (np.abs(semis[1:] - semis[:-1]) <= 15)
+    )
+    cumulative = np.concatenate(([0], np.cumsum(jump)))
+    up = np.zeros(n, dtype=bool)
+    for t in np.flatnonzero(~np.isnan(semis)):
+        a, b = max(0, t - window), min(n, t + window + 1)
+        if cumulative[b] - cumulative[a] >= 2 and np.any(
+            (semis[a:b] - semis[t] >= 9) & (semis[a:b] - semis[t] <= 15)
+        ):
+            up[t] = True
+    # 一个音要么整个升、要么不动；上面那层占 >= 5% 才认为有第二个声部。
+    fold = lambda value: (value + 6) % 12 - 6
+    j = 0
+    while j < n:
+        if np.isnan(semis[j]):
+            j += 1
+            continue
+        end = j
+        while (
+            end + 1 < n
+            and not np.isnan(semis[end + 1])
+            and abs(fold(semis[end + 1] - semis[end])) < 1.5
+        ):
+            end += 1
+        seg = semis[j : end + 1]
+        top = np.nanpercentile(seg, 95)
+        upper = (top - seg) <= 3
+        lower = (top - seg) >= 9
+        allow = np.mean(allowed[j : end + 1]) >= 0.5 if allowed is not None else True
+        up[j : end + 1] = bool(
+            up[j : end + 1].any()
+            and upper.mean() >= 0.05
+            and lower.any()
+            and allow
+        )
+        j = end + 1
+    fixed = raw.copy()
+    fixed[up] = raw[up] * 2.0
+    return fixed
+
+
+def _octave_find_repeats(chroma, raw, window=250, hop=125, max_cost=0.12):
+    """整首按 2.5 s 窗口找重复段（音级特征 subsequence DTW）。"""
+    import librosa
+    import numpy as np
+    from scipy.ndimage import minimum_filter1d
+
+    n = min(chroma.shape[1], raw.size)
+    if n < window + 2:
+        return []
+    C, raw = chroma[:, :n], raw[:n]
+    steps = np.array([[1, 1], [1, 2], [2, 1]])
+    found = []
+    for a in range(0, n - window, hop):
+        if (raw[a : a + window] > 0).mean() < 0.5:
+            continue
+        b = a + window
+        try:
+            cost = (
+                librosa.sequence.dtw(
+                    X=C[:, a:b],
+                    Y=C,
+                    metric="cosine",
+                    subseq=True,
+                    backtrack=False,
+                    step_sizes_sigma=steps,
+                )[-1]
+                / window
+            )
+        except Exception:
+            continue
+        local = np.flatnonzero(
+            (cost == minimum_filter1d(cost, max(3, window // 2))) & (cost <= max_cost)
+        )
+        candidates = []
+        for end in local[np.argsort(cost[local])]:
+            lo = max(0, end - 2 * window)
+            try:
+                _, path = librosa.sequence.dtw(
+                    X=C[:, a:b],
+                    Y=C[:, lo : end + 1],
+                    metric="cosine",
+                    subseq=True,
+                    step_sizes_sigma=steps,
+                )
+            except Exception:
+                continue
+            start = lo + path[-1][1]
+            if not 0.7 <= (end + 1 - start) / window <= 1.4:
+                continue
+            if min(end + 1, b) - max(start, a) > 0:
+                continue
+            if any(abs(start - c[0]) < window / 2 for c in candidates):
+                continue
+            candidates.append((int(start), int(end + 1), round(float(cost[end]), 3)))
+            if len(candidates) >= 6:
+                break
+        if candidates:
+            found.append({"a": (a, b), "refs": sorted(candidates)})
+    return found
+
+
+def _octave_repeat_rule(chroma, source, raw, table, allowed, pad=100, refx=2.0):
+    """重复对照：这一段比最像的几处低一个八度左右、持续 >= 150 ms → 升。"""
+    import librosa
+    import numpy as np
+
+    n = int(source.size)
+    fixed = source.copy()
+    for entry in table:
+        a_slice = slice(*entry["a"])
+        best = min(cost for _, _, cost in entry["refs"])
+        refs = []
+        for c0, c1, cost in entry["refs"]:
+            if cost > refx * max(best, 0.005):
+                continue
+            a = max(0, a_slice.start - pad)
+            b = min(n, a_slice.stop + pad)
+            c = max(0, c0 - pad)
+            d = min(n, c1 + pad)
+            try:
+                _, path = librosa.sequence.dtw(X=chroma[:, a:b], Y=chroma[:, c:d], metric="cosine")
+            except Exception:
+                continue
+            ref = np.full(b - a, np.nan)
+            for p, q in path[::-1]:
+                at = c + q
+                if 0 <= at < n:
+                    ref[p] = _octave_st(source[at : at + 1])[0]
+            refs.append(ref[a_slice.start - a : a_slice.start - a + a_slice.stop - a_slice.start])
+        if not refs:
+            continue
+        ref = np.nanmedian(np.vstack(refs), axis=0) if len(refs) > 1 else refs[0]
+        seg = _octave_st(source[a_slice])
+        low = ((ref - seg) >= 9) & ((ref - seg) <= 15)
+        region = np.convolve(low.astype(float), np.ones(31) / 31, "same") > 0.5
+        k = 0
+        while k < len(seg):
+            if not region[k]:
+                k += 1
+                continue
+            end = k
+            while end + 1 < len(seg) and region[end + 1]:
+                end += 1
+            allow = np.mean(allowed[a_slice.start + k : a_slice.start + end + 1]) >= 0.5
+            if end - k + 1 >= 15 and allow:
+                idx = a_slice.start + k + np.flatnonzero(low[k : end + 1])
+                fixed[idx] = source[idx] * 2.0
+            k = end + 1
+    # 一个音里升了的超过三分之一 → 整个音都升。
+    raised = fixed > source * 1.5
+    j = 0
+    while j < n:
+        if source[j] <= 0:
+            j += 1
+            continue
+        end = j
+        while (
+            end + 1 < n
+            and source[end + 1] > 0
+            and abs(12.0 * np.log2(source[end + 1] / source[end])) < 0.7
+        ):
+            end += 1
+        if raised[j : end + 1].mean() > 1.0 / 3.0:
+            fixed[j : end + 1] = source[j : end + 1] * 2.0
+        j = end + 1
+    return np.where(raw > 0, np.minimum(fixed, raw * 2.0), fixed)
+
+
+def _octave_blip_rule(fixed, raw, allowed, short=15, near=10):
+    """短时掉八度：<=150 ms、比前后都低 9–15 个半音 → 升。"""
+    import numpy as np
+
+    n = int(fixed.size)
+    semis = _octave_st(fixed)
+    voiced = ~np.isnan(semis)
+    result = fixed.copy()
+
+    def side(at, step):
+        got = []
+        i = at
+        while 0 <= i < n and len(got) < 5:
+            if voiced[i]:
+                got.append(semis[i])
+            elif not got and abs(i - at) >= near:
+                break
+            i += step
+        return np.median(got) if len(got) == 5 else np.nan
+
+    count = 0
+    j = 0
+    while j < n:
+        if not voiced[j]:
+            j += 1
+            continue
+        end = j
+        while end + 1 < n and voiced[end + 1] and abs(semis[end + 1] - semis[end]) < 7:
+            end += 1
+        if end - j + 1 <= short:
+            left, right = side(j - 1, -1), side(end + 1, 1)
+            lower = np.min([left, right])
+            d = lower - np.max(semis[j : end + 1])
+            allow = np.mean(allowed[j : end + 1]) >= 0.5
+            if (
+                not np.isnan(d)
+                and 9 <= lower - np.median(semis[j : end + 1]) <= 15
+                and d >= 7
+                and allow
+            ):
+                result[j : end + 1] = np.minimum(
+                    fixed[j : end + 1] * 2.0,
+                    np.where(raw[j : end + 1] > 0, raw[j : end + 1] * 2.0, fixed[j : end + 1] * 2.0),
+                )
+                count += 1
+        j = end + 1
+    return result
+
+
+def _octave_edge_rule(fixed, raw, gap=3, edge=2.0):
+    """边界防拆断：升上去的一片紧挨着没升、且原始测量在交界处连续 → 整片恢复。"""
+    import numpy as np
+
+    result = fixed.copy()
+    n = int(result.size)
+    semis = _octave_st(raw)
+    raised = (raw > 0) & (result > raw * 1.5)
+    j = 0
+    while j < n:
+        if not raised[j]:
+            j += 1
+            continue
+        end = j
+        while True:
+            k = end + 1
+            while k < n and raw[k] <= 0 and k - end <= gap:
+                k += 1
+            if k < n and k - end <= gap + 1 and raised[k]:
+                end = k
+            else:
+                break
+        broken = False
+        for at, step in ((j, -1), (end, 1)):
+            k = at + step
+            while 0 <= k < n and raw[k] <= 0 and abs(k - at) <= gap:
+                k += step
+            if 0 <= k < n and raw[k] > 0 and not raised[k] and abs(semis[k] - semis[at]) < edge:
+                broken = True
+        if broken:
+            result[j : end + 1] = np.where(raised[j : end + 1], raw[j : end + 1], result[j : end + 1])
+        j = end + 1
+    return result
+
+
+def _merge_f0_plan(base, fill):
+    """以 RMVPE 为基准，只在它无值的帧上用本次跟踪器补位。
+
+    sw2 在高音区可能自己上翻一个八度（它的 pm 守卫是单向的），rmvpe 有值的帧
+    一律保留 rmvpe；只有 rmvpe=0 而所选跟踪器有值时才补，覆盖低频/颤音等漏检。
+    """
+    import numpy as np
+
+    base = np.asarray(base, dtype=np.float64).reshape(-1)
+    fill = np.asarray(fill, dtype=np.float64).reshape(-1)
+    if base.size == 0:
+        return fill.copy()
+    out = np.where(np.isfinite(base), base, 0.0)
+    fill = np.where(np.isfinite(fill), fill, 0.0)
+    n = min(out.size, fill.size)
+    if n > 0:
+        gap = out[:n] <= 0
+        out[:n] = np.where(gap & (fill[:n] > 0), fill[:n], out[:n])
+    return out
+
+
+def _octave_rule_error(exc):
+    """八度规则在空候选段会触发已捕获的 ValueError；只留真实异常栈。"""
+    if isinstance(exc, ValueError) and "sample points is empty" in str(exc):
+        return
+    traceback.print_exc()
+
+
+def _repair_f0_octave_up(audio, raw):
+    """八度修复：只升不降，每帧最多比 RMVPE 原始测量高一个八度。
+
+    四条规则全部来自 dsh-singinglab 的 assets/sing/pitch_fix.py（窗口跳变、重复段 DTW 对照、
+    短时掉八度、边界防拆断）。A 组没有拆主唱/和声轨，因此没有「和声比人声低多少 dB」这一层；
+    改用干声奇偶谐波判断「低八度的人是不是本来就是主唱」，命中就不升。
+    """
+    import librosa
+    import numpy as np
+
+    raw = np.asarray(raw, dtype=np.float64).reshape(-1)
+    n = int(raw.size)
+    if n < 40:
+        return raw.copy()
+    # 整段都没有有音高的帧：四条规则都是空集合上的 no-op，直接返回，
+    # 省掉一次 CQT，也避免下游 find_peaks 在空数组上打 traceback。
+    if not np.any(raw > 0):
+        return raw.copy()
+    x = np.asarray(audio, dtype=np.float32).reshape(-1)
+    lead = np.zeros(n, dtype=bool)
+    try:
+        lead = _octave_low_is_lead(x, raw)
+    except Exception as exc:
+        _octave_rule_error(exc)
+    allowed = ~lead
+
+    chroma = None
+    try:
+        chroma = librosa.feature.chroma_cqt(y=x, sr=16000, hop_length=160)
+        m = min(chroma.shape[1], n)
+        if m < n:
+            chroma = np.pad(chroma, ((0, 0), (0, n - m)), mode="edge")
+        else:
+            chroma = chroma[:, :n]
+        chroma[:, chroma.sum(axis=0) == 0] = 1.0 / 12.0
+    except Exception as exc:
+        _octave_rule_error(exc)
+
+    try:
+        fixed = _octave_window_rule(raw, allowed)
+    except Exception as exc:
+        _octave_rule_error(exc)
+        fixed = raw.copy()
+    if chroma is not None:
+        try:
+            table = _octave_find_repeats(chroma, raw)
+            if table:
+                fixed = _octave_repeat_rule(chroma, fixed, raw, table, allowed)
+        except Exception as exc:
+            _octave_rule_error(exc)
+    try:
+        fixed = _octave_blip_rule(fixed, raw, allowed)
+    except Exception as exc:
+        _octave_rule_error(exc)
+    try:
+        fixed = _octave_edge_rule(fixed, raw)
+    except Exception as exc:
+        _octave_rule_error(exc)
+    fixed = np.nan_to_num(fixed, nan=0.0, posinf=0.0, neginf=0.0)
+    # 只升不降，且最多升一个八度。
+    return np.where(raw > 0, np.clip(fixed, raw, raw * 2.0), fixed)
 
 
 def _align_latency(shifted, reference, sample_rate, max_ms: float = 120.0):
@@ -351,7 +1102,7 @@ def _align_latency(shifted, reference, sample_rate, max_ms: float = 120.0):
     return out[: np.asarray(reference).size]
 
 
-def _shift_pitch_formant(samples, sample_rate, semitones: float):
+def _shift_pitch_formant(samples, sample_rate, semitones: float, label: str = "高音补救"):
     """升 semitones 半音并保持共振峰（ffmpeg rubberband），走管道不落临时文件。"""
     import shutil
     import subprocess
@@ -360,7 +1111,7 @@ def _shift_pitch_formant(samples, sample_rate, semitones: float):
 
     exe = shutil.which("ffmpeg")
     if not exe:
-        print("[rvc] 高音补救跳过：PATH 里没有 ffmpeg", file=sys.stderr)
+        print("[rvc] %s跳过：PATH 里没有 ffmpeg" % label, file=sys.stderr)
         return None
     rate = float(2.0 ** (float(semitones) / 12.0))
     wave = np.asarray(samples, dtype=np.float32)
@@ -378,12 +1129,44 @@ def _shift_pitch_formant(samples, sample_rate, semitones: float):
     )
     if proc.returncode != 0 or not proc.stdout:
         tail = _last_line(proc.stderr.decode("utf-8", "replace")) if proc.stderr else "returncode %s" % proc.returncode
-        print("[rvc] 高音补救跳过：ffmpeg rubberband 不可用（%s）" % tail, file=sys.stderr)
+        print("[rvc] %s跳过：ffmpeg rubberband 不可用（%s）" % (label, tail), file=sys.stderr)
         return None
     out = np.frombuffer(proc.stdout, dtype="<f4").astype(np.float32, copy=True)
     if out.size < 16:
         return None
     return out, int(sample_rate)
+
+
+def _shift_stem(samples, sample_rate, semitones: int):
+    """整条分轨按半音移调，保持原长度与声道；失败返回 None。
+
+    rubberband 会引入十几毫秒的整体延迟，按原声道做包络对齐后再裁/补到原长度，
+    保证混音时人声和伴奏不错位、时长不变。
+    """
+    import numpy as np
+
+    if not semitones:
+        return np.asarray(samples, dtype=np.float32)
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    out = []
+    for channel in arr:
+        shifted = _shift_pitch_formant(channel, sample_rate, semitones, label="伴奏移调")
+        if shifted is None:
+            return None
+        data, rate = shifted
+        if int(rate) != int(sample_rate):
+            return None
+        data = _align_latency(data, channel, sample_rate)
+        if data.size < channel.size:
+            data = np.pad(data, (0, channel.size - data.size))
+        else:
+            data = data[: channel.size]
+        data = np.nan_to_num(np.asarray(data, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        out.append(data)
+    return np.stack(out, axis=0)
+
 def _release_memory() -> None:
     """把本轮推理释放的堆还给系统。
 
@@ -396,6 +1179,12 @@ def _release_memory() -> None:
         gc.collect()
     except Exception:
         pass
+    try:
+        from tools.cuda_graph import release_all_cuda_graphs
+
+        release_all_cuda_graphs()
+    except Exception:
+        pass
     if os.name == "nt":
         try:
             import ctypes
@@ -403,6 +1192,43 @@ def _release_memory() -> None:
             ctypes.CDLL("msvcrt")._heapmin()
         except Exception:
             pass
+
+
+def _release_separator(state: dict, kind: str) -> None:
+    """只清掉指定的分离模型缓存，下次用到时由 get_*_separator 重新载入。"""
+    state[kind] = None
+    state[kind + "Path"] = ""
+
+
+def _flush_cuda() -> None:
+    """先回收 Python 侧不可达对象，再把它们占用的 CUDA 块还给驱动。
+
+    只做 gc + empty_cache：不碰 RVC 的 CUDA graph，也不清其它模型缓存。
+    """
+    try:
+        import gc
+
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        import torch
+
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _cached_separator(state: dict, kind: str, model_path: str, build, on_load=None):
+    """按模型路径缓存分离器；缓存被清或路径变了就重建。"""
+    if state[kind] is not None and state[kind + "Path"] == model_path:
+        return state[kind]
+    separator = build()
+    state[kind] = separator
+    state[kind + "Path"] = model_path
+    if on_load is not None:
+        on_load(separator)
+    return separator
 
 
 def main() -> int:
@@ -448,6 +1274,20 @@ def main() -> int:
     if os.path.isdir(uvr_dir):
         sys.path.insert(0, uvr_dir)
     sys.path.insert(0, root)
+    # 共享运行时的 site-packages 里带一份 CPU 版 onnxruntime；派生 venv 里装的是
+    # onnxruntime-gpu。venv 的 purelib 本来就在 sys.path 里，但排在运行时后面，
+    # 直接 import 会拿到 CPU 版（UVR / SwiftF0 因此回落 CPU）。挪到最前再用。
+    try:
+        import sysconfig
+
+        purelib = sysconfig.get_paths().get("purelib")
+        if purelib and os.path.isdir(purelib):
+            sys.path[:] = [
+                p for p in sys.path if os.path.abspath(p) != os.path.abspath(purelib)
+            ]
+            sys.path.insert(0, purelib)
+    except Exception:
+        pass
     os.chdir(root)
 
     os.environ["weight_root"] = voices
@@ -477,6 +1317,11 @@ def main() -> int:
         config = Config()
     finally:
         sys.argv = saved_argv
+    print(
+        "[rvc] 推理设备：%s（%s）"
+        % (config.device, "fp16" if config.is_half else "fp32"),
+        file=sys.stderr,
+    )
 
     from infer.audio import load_audio, wav2  # noqa: E402
     from infer.vc.modules import VC  # noqa: E402
@@ -494,11 +1339,14 @@ def main() -> int:
     #   hy2   = 旧默认：rmvpe 打底、只在高音区用 pm 修八度上跳
     #   pm    = 纯 Praat 自相关（高音准，但低音/气声段容易乱跳、把音量打空）
     #   rmvpe = 上游旧默认（中低音稳，900 Hz 以上容易掉八度；也用来做“完全旧行为”回退）
-    # 覆盖方式：环境变量 RVC_F0_METHOD=<上面任意一个>
-    f0_method = (os.environ.get("RVC_F0_METHOD") or "rmvpe").strip().lower()
-    if f0_method not in ("pm", "rmvpe", "hy2", "swift", "sw2"):
-        f0_method = "rmvpe"
+    # 覆盖方式：环境变量 RVC_F0_METHOD=<上面任意一个>（请求里的 f0Method 优先）
+    f0_method = _normalize_f0_method(os.environ.get("RVC_F0_METHOD")) or "rmvpe"
     print("[rvc] f0 跟踪器：%s" % f0_method, file=sys.stderr)
+
+    def req_f0_method(req: dict) -> str:
+        """本次请求的跟踪器；没带才回落到启动时的环境变量。`none` = 沿用曲线不检测。"""
+        return _pick_request_f0_method(req.get("f0Method"), f0_method)
+
 
     def voice_path(name: str) -> str:
         base = name if name.lower().endswith(".pth") else name + ".pth"
@@ -618,52 +1466,227 @@ def main() -> int:
                 wav2(wav_file, out, output_format)
 
     uvr_model = (os.environ.get("RVC_UVR_MODEL") or "").strip()
-    separation = {"model": None, "high": None, "highPath": ""}
+    separation = {"model": None, "high": None, "highPath": "", "lead": None, "leadPath": "", "dereverb": None, "dereverbPath": ""}
     # 长音频切片：整段一次性喂给 HuBERT，显卡紧张时会 CUDA OOM（实测 2 分钟人声 + gpt-sovits 共存）。
     CHUNK_SECONDS = 20.0
     OVERLAP_SECONDS = 0.3
 
-    def run_vc(path: str, pitch: int, index_rate: float, protect: float, chunked: bool = True, _rescue: bool = True):
-        """整段或分段跑 RVC，返回 (sampleRate, int16 波形)。
+    def _f0_plan(audio, method=None):
+        """按本次选中的跟踪器补 RMVPE 的漏帧，再做只升不降的八度修复，给注入用。
+
+        `rmvpe` 分支与旧行为逐样本一致；其它跟踪器只补 RMVPE=0 的帧，RMVPE 有值的
+        帧一律保留，避免 sw2 的倍频误判污染 plan。
+        """
+        import numpy as np
+
+        method = method or f0_method
+        model = getattr(vc.pipeline, "model_rmvpe", None)
+        if model is None:
+            from infer.rmvpe import RMVPE
+
+            model = RMVPE(os.path.join(assets, "rmvpe", "rmvpe.pt"), False)
+            vc.pipeline.model_rmvpe = model
+        rmvpe = np.asarray(model.infer_from_audio(np.asarray(audio, dtype=np.float32), thred=0.03), dtype=np.float64)
+        filled = 0
+        fill_median = 0.0
+        if method == "rmvpe":
+            source = rmvpe
+        else:
+            # 与真正转换用同一套 get_f0，p_len 口径也保持一致。
+            p_len = max(1, int(np.ceil(float(np.asarray(audio).size) / float(vc.pipeline.window))))
+            primary = np.asarray(
+                vc.pipeline.get_f0(np.asarray(audio, dtype=np.float32), p_len, 0, method)[1],
+                dtype=np.float64,
+            )
+            n = min(rmvpe.size, primary.size)
+            mask = (rmvpe[:n] <= 0) & np.isfinite(primary[:n]) & (primary[:n] > 0)
+            filled = int(np.sum(mask))
+            if filled:
+                fill_median = float(np.median(primary[:n][mask]))
+            source = _merge_f0_plan(rmvpe, primary)
+        plan = _repair_f0_octave_up(audio, source)
+        changed = int(np.sum((source > 0) & (plan > source * 1.5)))
+        plan_voiced = plan[plan > 0]
+        plan_median = float(np.median(plan_voiced)) if plan_voiced.size else 0.0
+        plan_ratio = (100.0 * plan_voiced.size / plan.size) if plan.size else 0.0
+        print(
+            "[rvc] 八度修复（RMVPE 基准 + %s 补 %d 帧，补位中位 %.1f Hz）："
+            "plan %d 帧，有效帧 %.1f%%，中位音高 %.1f Hz，升八度 %d 帧"
+            % (method, filled, fill_median, plan.size, plan_ratio, plan_median, changed),
+            file=sys.stderr,
+        )
+        return plan
+
+    def _key_f0(path, method=None):
+        """自动定调只测音高：跟随本次转换所用的 f0 跟踪器，避免两套跟踪器差一个八度。
+
+        rmvpe 保持旧行为（用与训练标签同源的 RMVPE）；sw2 / swift / hy2 / pm 走
+        `vc.pipeline.get_f0`，与真正转换时用的是同一套实现。
+        """
+        import numpy as np
+
+        from infer.audio import load_audio
+
+        method = method or f0_method
+        audio = load_audio(path, 16000)
+        if method == "rmvpe":
+            model = getattr(vc.pipeline, "model_rmvpe", None)
+            if model is None:
+                from infer.rmvpe import RMVPE
+
+                model = RMVPE(os.path.join(assets, "rmvpe", "rmvpe.pt"), False)
+                vc.pipeline.model_rmvpe = model
+            return np.asarray(model.infer_from_audio(audio, thred=0.03), dtype=np.float64)
+        p_len = max(1, int(np.ceil(float(np.asarray(audio).size) / float(vc.pipeline.window))))
+        return np.asarray(
+            vc.pipeline.get_f0(np.asarray(audio, dtype=np.float32), p_len, 0, method)[1],
+            dtype=np.float64,
+        )
+
+    def _plan_slice(plan, start, end):
+        if plan is None:
+            return None
+        a = max(0, int(start) // 160)
+        b = min(int(plan.size), int(end) // 160 + 1)
+        return plan[a:b] if b > a else None
+
+    def run_vc(
+        path: str,
+        pitch: int,
+        index_rate: float,
+        protect: float,
+        chunked: bool = True,
+        _rescue: bool = True,
+        f0_curve=None,
+        *,
+        f0_method_override=None,
+        silence_chunk=None,
+        f0_octave_fix=None,
+        rescue_enabled=None,
+        forced_span=None,
+    ):
+        """整段或分段跑 RVC，返回 (sampleRate, int16 波形, 高音补救统计, 强制保留帧数)。
 
         分段时按**绝对时间轴**摆放每一片：每片输出先裁/补到它应有的长度，再叠进总缓冲，
         接缝处用互补权重交叉淡入淡出。这样每片的长度误差不会累积，不会出现「唱到后面人声比伴奏慢」。
         每片还按它相对全局的峰值补回音量（RVC 会把每片输出峰值归一化到 0.99，不补会忽大忽小）。
+
+        `f0_curve` 是可选的 10 ms 帧外部 f0（Hz，0 = 清音），编辑优先：曲线有值的帧
+        一律采用曲线值，新检测只补曲线没覆盖的帧。`f0Method=none` 时完全不跑检测器，
+        必须带曲线。第四项是编辑有值但新检测判为清音、仍被强制保留的帧数。
         """
         import numpy as np
         import soundfile as sf
 
         audio = load_audio(path, 16000)
+        method = f0_method_override or f0_method
+        use_silence_chunk = SILENCE_CHUNK if silence_chunk is None else bool(silence_chunk)
+        use_octave_fix = F0_OCTAVE_FIX if f0_octave_fix is None else bool(f0_octave_fix)
+        if f0_curve is not None:
+            f0_curve = np.asarray(f0_curve, dtype=np.float64).reshape(-1)
+        user_curve = f0_curve is not None
+        if method == "none" and not user_curve:
+            raise ValueError("f0Method=none 需要沿用现有曲线（f0Curve）")
+        # 冲突帧按全局 10 ms 网格去重累计：分片重叠区不会重复计数。
+        total_frames = max(1, int(np.ceil(float(np.asarray(audio).size) / 160.0)))
+        forced_mask = np.zeros(total_frames, dtype=bool)
+
+        def _reset_forced():
+            vc.pipeline._last_f0_forced_plan_mask = None
+
+        def _collect_forced(offset_frames):
+            if not user_curve:
+                return
+            mask = getattr(vc.pipeline, "_last_f0_forced_plan_mask", None)
+            if mask is None:
+                return
+            arr = np.asarray(mask, dtype=bool).reshape(-1)
+            if not arr.size:
+                return
+            start = max(0, int(offset_frames))
+            end = min(total_frames, start + arr.size)
+            if end > start:
+                forced_mask[start:end] |= arr[: end - start]
+
+        def _forced_total():
+            # 选段重跑只统计选区本身；上下文窗口里的冲突只影响听感，不写回 conv。
+            if forced_span is None:
+                return int(forced_mask.sum())
+            a = max(0, int(forced_span[0]))
+            b = min(total_frames, int(forced_span[1]))
+            return int(forced_mask[a:b].sum()) if b > a else 0
+        plan = None
+        # 内部通路：调用方显式传了曲线（调音面板保存的编辑曲线）就直接用；
+        # 没传时才看八度修复。
+        if f0_curve is not None:
+            plan = f0_curve
+        elif use_octave_fix:
+            try:
+                plan = _f0_plan(audio, method)
+            except Exception:
+                print("[rvc] 八度修复跳过：%s" % traceback.format_exc()[-800:], file=sys.stderr)
+                plan = None
+
         chunk = int(CHUNK_SECONDS * 16000)
         if not chunked or len(audio) <= chunk:
             # vc_single 返回 (状态文本, (采样率, 波形))。直接透传会让调用方把状态文本
             # 当成采样率（`int("【单次推理】…")` → ValueError），短于 20 秒必现；
             # 变声（convert）与翻唱（cover）都走这里，改的时候两条路径一起看。
-            status, result = vc.vc_single(0, path, pitch, f0_method, current["index"], index_rate, 0, 1.0, protect)
+            _reset_forced()
+            status, result = vc.vc_single(
+                0, path, pitch, method, current["index"], index_rate, 0, 1.0, protect, f0_curve=plan
+            )
+            _collect_forced(0)
             if not result or result[0] is None or result[1] is None:
-                return status, None
-            if _rescue:
-                result = _maybe_rescue(path, result, pitch, index_rate, protect, chunked)
-            return result
+                return status, None, _rescue_stats(enabled=rescue_enabled), 0
+            # none 模式连高音补救也跳过：它内部会用 parselmouth 重新测音高，
+            # 与「完全不跑检测器、原样使用曲线」的承诺冲突。
+            if _rescue and method != "none":
+                result, rescue_stats = _maybe_rescue(
+                    path, result, pitch, index_rate, protect, chunked, plan,
+                    rescue_enabled=rescue_enabled, f0_method_override=method,
+                    silence_chunk=use_silence_chunk, f0_octave_fix=use_octave_fix,
+                )
+                return result[0], result[1], rescue_stats, _forced_total()
+            return result[0], result[1], _rescue_stats(enabled=rescue_enabled), _forced_total()
 
         overlap = int(OVERLAP_SECONDS * 16000)
         global_peak = float(np.abs(audio).max()) or 1.0
         pieces = []
-        total_chunks = len(range(0, len(audio), chunk))
+        if use_silence_chunk:
+            try:
+                starts = [0] + _silence_chunk_cuts(audio)
+            except Exception:
+                print("[rvc] 静音点分片跳过：%s" % traceback.format_exc()[-800:], file=sys.stderr)
+                starts = list(range(0, len(audio), chunk))
+        else:
+            starts = list(range(0, len(audio), chunk))
+        total_chunks = len(starts)
         tmp = path + ".part.wav"
         try:
-            index = 0
-            for start in range(0, len(audio), chunk):
-                index += 1
+            for index, start in enumerate(starts):
                 # 还没到最后一片时多带一段尾巴，供拼接时交叉淡入淡出。
-                tail = overlap if start + chunk < len(audio) else 0
-                end = min(len(audio), start + chunk + tail)
+                tail = overlap if index + 1 < total_chunks else 0
+                end = min(len(audio), starts[index + 1] + tail) if index + 1 < total_chunks else len(audio)
                 segment = audio[start:end]
                 sf.write(tmp, segment, 16000, subtype="FLOAT")
-                print("[rvc] 切片 %d/%d：%.1f 秒" % (index, total_chunks, len(segment) / 16000.0), file=sys.stderr)
-                status, result = vc.vc_single(0, tmp, pitch, f0_method, current["index"], index_rate, 0, 1.0, protect)
+                print("[rvc] 切片 %d/%d：%.1f 秒" % (index + 1, total_chunks, len(segment) / 16000.0), file=sys.stderr)
+                _reset_forced()
+                status, result = vc.vc_single(
+                    0,
+                    tmp,
+                    pitch,
+                    method,
+                    current["index"],
+                    index_rate,
+                    0,
+                    1.0,
+                    protect,
+                    f0_curve=_plan_slice(plan, start, end),
+                )
+                _collect_forced(start // 160)
                 if not result or result[0] is None or result[1] is None:
-                    return status, None
+                    return status, None, _rescue_stats(enabled=rescue_enabled), 0
                 sample_rate = int(result[0])
                 piece = np.asarray(result[1]).astype(np.float32) / 32768.0
                 peak = float(np.abs(segment).max()) or 1.0
@@ -682,7 +1705,7 @@ def main() -> int:
             except OSError:
                 pass
         if not pieces:
-            return "没有可转换的音频", None
+            return "没有可转换的音频", None, _rescue_stats(enabled=rescue_enabled), 0
 
         # 绝对时间轴拼装：总长 = 输入时长 × 输出采样率，避免逐片拼接把误差累加成延迟。
         sample_rate = pieces[0][3]
@@ -712,18 +1735,28 @@ def main() -> int:
             weight[at:stop] += ramp[:span]
         mixed /= np.maximum(weight, 1e-3)
         output = (sample_rate, (np.clip(mixed, -1.0, 1.0) * 32767).astype(np.int16))
-        if _rescue:
-            output = _maybe_rescue(path, output, pitch, index_rate, protect, chunked)
-        return output
+        rescue_stats = _rescue_stats(enabled=rescue_enabled)
+        if _rescue and method != "none":
+            output, rescue_stats = _maybe_rescue(
+                path, output, pitch, index_rate, protect, chunked, plan,
+                rescue_enabled=rescue_enabled, f0_method_override=method,
+                silence_chunk=use_silence_chunk, f0_octave_fix=use_octave_fix,
+            )
+        return output[0], output[1], rescue_stats, _forced_total()
 
-    def _maybe_rescue(path, result, pitch, index_rate, protect, chunked):
+    def _maybe_rescue(path, result, pitch, index_rate, protect, chunked, f0_curve=None,
+                      *, rescue_enabled=None, f0_method_override=None,
+                      silence_chunk=None, f0_octave_fix=None):
         """高音段整段唱错（掉八度/跑到别的音）时，降几半音重唱再保共振峰升回去。
 
         只在「高音帧里错音比例超过阈值」时触发，重唱后必须确实变好才采用；
         否则原样返回，任何异常都吞掉——这是补救，不该把整次转换搞失败。
+        返回 `(result, stats)`，stats 记录是否触发/采用、修复前后错音率与移调步数。
+        若这次调用本身就是在重唱（`_rescue=False`），stats 的 `enabled` 仍按本次请求的开关填。
         """
-        if not HIGH_RESCUE:
-            return result
+        stats = _rescue_stats(enabled=rescue_enabled)
+        if not (HIGH_RESCUE if rescue_enabled is None else bool(rescue_enabled)):
+            return result, stats
         try:
             import numpy as np
 
@@ -734,7 +1767,7 @@ def main() -> int:
             if original.ndim > 1:
                 original = original.mean(axis=1)
             if original.size < sample_rate:
-                return result
+                return result, stats
             # 干声按 44.1 kHz 解码再测 F0：16 kHz 下 parselmouth 在 1 kHz 以上会掉八度、
             # 清浊判断也偏，测出来的错音比例不可信；44.1 kHz 与输出同一个 10 ms 网格。
             src_mono = load_audio(path, 44100)
@@ -742,31 +1775,39 @@ def main() -> int:
             _src_curve = _pitch_curve(src_mono, src_rate)
             _out_curve = _pitch_curve(original, sample_rate)
             bad, total = _high_error_ratio(_src_curve, _out_curve, pitch)
+            stats.update(badBefore=round(float(bad), 4), totalFrames=int(total))
             if total < 40:
-                return result
+                return result, stats
             print("[rvc] 高音检查：%d 个高音帧，错音 %.1f%%" % (total, bad * 100.0), file=sys.stderr)
             if bad < RESCUE_MIN_BAD:
-                return result
+                return result, stats
+            stats["triggered"] = True
             lower = pitch - RESCUE_STEPS
             if lower < -24:
-                return result
-            alt = run_vc(path, lower, index_rate, protect, chunked, _rescue=False)
-            if alt is None or alt[0] is None or alt[1] is None:
+                stats["note"] = "补唱目标低于 -24 半音，跳过"
+                return result, stats
+            alt_rate, alt_wave, _, _ = run_vc(
+                path, lower, index_rate, protect, chunked, _rescue=False, f0_curve=f0_curve,
+                f0_method_override=f0_method_override, silence_chunk=silence_chunk,
+                f0_octave_fix=f0_octave_fix, rescue_enabled=rescue_enabled,
+            )
+            if alt_rate is None or alt_wave is None:
                 print(
                     "[rvc] 高音补救：降 %d 半音重唱失败，保留原输出（%s）"
-                    % (RESCUE_STEPS, _last_line(alt[0] if alt else "无结果")),
+                    % (RESCUE_STEPS, _last_line(alt_rate if alt_rate else "无结果")),
                     file=sys.stderr,
                 )
-                return result
-            alt_rate = int(alt[0])
-            alt_raw = np.asarray(alt[1])
+                stats["note"] = "降调重唱失败"
+                return result, stats
+            alt_raw = np.asarray(alt_wave)
             alt_scale = 32768.0 if alt_raw.dtype.kind in "iu" else 1.0
             lower_wave = alt_raw.astype(np.float32) / alt_scale
             if lower_wave.ndim > 1:
                 lower_wave = lower_wave.mean(axis=1)
-            shifted = _shift_pitch_formant(lower_wave, alt_rate, RESCUE_STEPS)
+            shifted = _shift_pitch_formant(lower_wave, int(alt_rate), RESCUE_STEPS)
             if shifted is None:
-                return result
+                stats["note"] = "保共振峰升调失败"
+                return result, stats
             up, up_rate = shifted
             if up.ndim > 1:
                 up = up.mean(axis=1)
@@ -775,24 +1816,28 @@ def main() -> int:
             bad_after, total_after = _high_error_ratio(
                 _pitch_curve(src_mono, src_rate), _pitch_curve(fixed, up_rate), pitch
             )
+            stats.update(badAfter=round(float(bad_after), 4), totalFrames=int(total_after))
             if total_after >= 40 and bad_after < bad - 0.05:
+                stats["applied"] = True
                 print(
                     "[rvc] 高音补救生效：错音 %.1f%% → %.1f%%（降 %d 半音重唱后升回）"
                     % (bad * 100.0, bad_after * 100.0, RESCUE_STEPS),
                     file=sys.stderr,
                 )
-                return (up_rate, (np.clip(fixed, -1.0, 1.0) * 32767).astype(np.int16))
+                return (up_rate, (np.clip(fixed, -1.0, 1.0) * 32767).astype(np.int16)), stats
             print(
                 "[rvc] 高音补救无效：错音 %.1f%% → %.1f%%，保留原输出"
                 % (bad * 100.0, bad_after * 100.0),
                 file=sys.stderr,
             )
+            stats["note"] = "修复后没有明显变好，保留原输出"
         except Exception as error:
             if _env_switch("RVC_RESCUE_DEBUG", "0"):
                 print("[rvc] 高音补救异常：%s" % traceback.format_exc(), file=sys.stderr)
             else:
                 print("[rvc] 高音补救跳过：%s" % error, file=sys.stderr)
-        return result
+            stats["note"] = str(error)[:200]
+        return result, stats
 
 
     def encode(req: dict) -> None:
@@ -840,7 +1885,12 @@ def main() -> int:
             import sysconfig
 
             purelib = sysconfig.get_paths().get("purelib")
-            if purelib and purelib not in sys.path:
+            if purelib and os.path.isdir(purelib):
+                # 必须在最前，否则共享运行时的 CPU 版 onnxruntime 会先被找到。
+                sys.path[:] = [
+                    p for p in sys.path
+                    if os.path.abspath(p) != os.path.abspath(purelib)
+                ]
                 sys.path.insert(0, purelib)
         except Exception:
             pass
@@ -852,16 +1902,39 @@ def main() -> int:
 
     def get_high_separator(model_path):
         """高质量档：Mel-Band RoFormer（CUDAGPU）；失败由调用方回退默认档。"""
-        if separation["high"] is not None and separation["highPath"] == model_path:
-            return separation["high"]
         if not model_path or not os.path.isfile(model_path):
             raise RuntimeError("高质量分离权重未下载：%s" % (model_path or "(未配置路径)"))
         from melband import MelBandSeparator
 
-        separation["high"] = MelBandSeparator(model_path)
-        separation["highPath"] = model_path
-        print("[rvc] 高质量分离模型已载入 %s（%s）" % (model_path, separation["high"].provider), file=sys.stderr)
-        return separation["high"]
+        return _cached_separator(
+            separation, "high", model_path,
+            lambda: MelBandSeparator(model_path),
+            lambda sep: print("[rvc] 高质量分离模型已载入 %s（%s）" % (model_path, sep.provider), file=sys.stderr),
+        )
+
+    def get_lead_separator(model_path):
+        """拆主唱：BS-RoFormer karaoke（只用 GPU）；失败由调用方回退整轨人声。"""
+        if not model_path or not os.path.isfile(model_path):
+            raise RuntimeError("拆主唱权重未下载：%s" % (model_path or "(未配置路径)"))
+        from melband import KaraokeSeparator
+
+        return _cached_separator(
+            separation, "lead", model_path,
+            lambda: KaraokeSeparator(model_path),
+            lambda sep: print("[rvc] 拆主唱模型已载入 %s（%s）" % (model_path, sep.provider), file=sys.stderr),
+        )
+
+    def get_dereverb_separator(model_path):
+        """去混响：BS-RoFormer dereverb（只用 GPU）；失败由调用方回退原始人声。"""
+        if not model_path or not os.path.isfile(model_path):
+            raise RuntimeError("去混响权重未下载：%s" % (model_path or "(未配置路径)"))
+        from melband import DereverbSeparator
+
+        return _cached_separator(
+            separation, "dereverb", model_path,
+            lambda: DereverbSeparator(model_path),
+            lambda sep: print("[rvc] 去混响模型已载入 %s（%s）" % (model_path, sep.provider), file=sys.stderr),
+        )
 
     def load_song(path: str):
         """整首歌解码成 44.1 kHz 立体声 float32（分离模型固定用这个采样率）。
@@ -941,11 +2014,11 @@ def main() -> int:
         ticks = np.arange(max(1, int(out_len)), dtype=np.float64) / float(out_sr)
         return np.interp(ticks, centre, mask).astype(np.float32)
 
-    def gate_vocal(conv, src, src_sr, conv_sr):
+    def gate_vocal(conv, src, src_sr, conv_sr, enabled=None):
         """静音门后处理：conv 是 RVC 输出（int16 或 float），src 是同一段干声。"""
         import numpy as np
 
-        if not GATE_ENABLED:
+        if not (GATE_ENABLED if enabled is None else bool(enabled)):
             return conv
         try:
             data = np.asarray(conv)
@@ -960,6 +2033,33 @@ def main() -> int:
         except Exception as error:
             print("[rvc] 静音门跳过：%s" % error, file=sys.stderr)
             return conv
+
+    def _empty_guard_stats():
+        """保护没运行 / 算不出来时的统计：全 0，面板与排障时能明确区分。"""
+        return {"meanWeight": 0.0, "frames": 0, "framesGeHalf": 0, "frameRatioGeHalf": 0.0, "replacedSec": 0.0}
+
+    def _guard_stats(weights, sample_rate):
+        """把逐采样权重汇总成可读统计：平均权重、≥0.5 的帧占比、替换秒数（权重积分）。"""
+        import numpy as np
+
+        if weights is None:
+            return _empty_guard_stats()
+        w = np.asarray(weights, dtype=np.float32).reshape(-1)
+        if w.size == 0 or sample_rate <= 0:
+            return _empty_guard_stats()
+        hop = max(1, int(round(float(sample_rate) * 0.01)))
+        n_frames = max(1, int(np.ceil(w.size / float(hop))))
+        padded = np.zeros(n_frames * hop, dtype=np.float32)
+        padded[: w.size] = w[: n_frames * hop]
+        frame_mean = padded.reshape(n_frames, hop).mean(axis=1)
+        ge_half = int(np.sum(frame_mean >= 0.5))
+        return {
+            "meanWeight": round(float(w.mean()), 4),
+            "frames": int(n_frames),
+            "framesGeHalf": ge_half,
+            "frameRatioGeHalf": round(ge_half / float(n_frames), 4),
+            "replacedSec": round(float(w.sum()) / float(sample_rate), 3),
+        }
 
     # 气声保护：模型遇到气声/轻声（干声几乎没有谐波结构）时会自己「编」一段低频嗡鸣，音量还比
     # 干声高 15–25 dB，听感像被压低喉咙唱出来。这里按「干声谐噪比低 + 输出明显比干声更响」反推
@@ -1023,38 +2123,6 @@ def main() -> int:
         weights = np.convolve(keep.astype(np.float64), window / window.sum(), mode="same") if window.sum() > 0 else keep.astype(np.float64)
         out_ticks = np.arange(conv.size, dtype=np.float64) / float(conv_sr)
         return np.interp(out_ticks, src_ticks, weights).astype(np.float32)
-
-    def breath_guard(conv, src, src_sr, conv_sr):
-        """气声保护后处理：conv 是 RVC 输出（int16 或 float），src 是同一段干声。"""
-        import numpy as np
-
-        if not BREATH_ENABLED:
-            return conv
-        try:
-            data = np.asarray(conv)
-            integer = np.issubdtype(data.dtype, np.integer)
-            scale = 32768.0 if integer else 1.0
-            data = data.astype(np.float32) / scale
-            weights = breath_weights(src, src_sr, data, conv_sr)
-            if weights is None:
-                return conv
-            from math import gcd
-            from scipy.signal import resample_poly
-
-            dry = np.asarray(src, dtype=np.float32).reshape(-1)
-            if int(src_sr) != int(conv_sr):
-                g = gcd(int(src_sr), int(conv_sr))
-                dry = resample_poly(dry, int(conv_sr) // g, int(src_sr) // g).astype(np.float32)
-            mixed = data.copy()
-            n = min(mixed.size, dry.size)
-            if n > 0:
-                mixed[:n] = data[:n] * (1.0 - weights[:n]) + dry[:n] * weights[:n]
-            if integer:
-                return (np.clip(mixed, -1.0, 1.0) * 32767.0).astype(np.int16)
-            return mixed
-        except Exception as error:
-            print("[rvc] 气声保护跳过：%s" % error, file=sys.stderr)
-            return conv
 
     # 高音幻觉保护：干声里根本没有高音内容时，模型偶尔会凭空「唱」出一个高八度的音
     # （1300–1600 Hz、谐噪比只有 2–4 dB 的噪声帧），听感像突然尖叫或整句移调。这里把干声与
@@ -1161,20 +2229,27 @@ def main() -> int:
         ticks = np.arange(conv.size, dtype=np.float64) / float(conv_sr)
         return np.interp(ticks, src_ticks, weights).astype(np.float32)
 
-    def high_guard(conv, src, src_sr, conv_sr, pitch=0):
-        """高音幻觉保护后处理：conv 是 RVC 输出（int16 或 float），src 是同一段干声。"""
+    def output_guard(conv, src, src_sr, conv_sr, pitch=0, high_enabled=None, breath_enabled=None):
+        """输出保护：高音幻觉 + 气声共用一套混合机制，先算两个 mask 再取并集。
+
+        与旧版「先 high_guard 再 breath_guard」逐样本等价的要点：气声 mask 必须在
+        「高音幻觉已换回干声」的中间信号上测量——旧顺序正是靠这个副作用让被高音保护
+        换掉的帧不再满足气声条件。这里把这一步显式化，两个 mask 都算完后再统一混合。
+        返回 `(conv, high_stats, breath_stats)`。
+        """
         import numpy as np
 
-        if not HIGH_ENABLED:
-            return conv
+        high_on = HIGH_ENABLED if high_enabled is None else bool(high_enabled)
+        breath_on = BREATH_ENABLED if breath_enabled is None else bool(breath_enabled)
+        high_stats = _empty_guard_stats()
+        breath_stats = _empty_guard_stats()
+        if not high_on and not breath_on:
+            return conv, high_stats, breath_stats
         try:
             data = np.asarray(conv)
             integer = np.issubdtype(data.dtype, np.integer)
             scale = 32768.0 if integer else 1.0
             data = data.astype(np.float32) / scale
-            weights = high_weights(src, src_sr, data, conv_sr, pitch=pitch)
-            if weights is None:
-                return conv
             from math import gcd
             from scipy.signal import resample_poly
 
@@ -1182,18 +2257,33 @@ def main() -> int:
             if int(src_sr) != int(conv_sr):
                 g = gcd(int(src_sr), int(conv_sr))
                 dry = resample_poly(dry, int(conv_sr) // g, int(src_sr) // g).astype(np.float32)
-            mixed = data.copy()
-            n = min(mixed.size, dry.size)
-            if n > 0:
-                mixed[:n] = data[:n] * (1.0 - weights[:n]) + dry[:n] * weights[:n]
-            if integer:
-                return (np.clip(mixed, -1.0, 1.0) * 32767.0).astype(np.int16)
-            return mixed
+            # mask 1：高音幻觉，在原始输出上判断。
+            high_w = high_weights(src, src_sr, data, conv_sr, pitch=pitch) if high_on else None
+            if high_w is not None:
+                high_stats = _guard_stats(high_w, conv_sr)
+            # 中间信号：只把高音幻觉 mask 混回干声，供气声 mask 判断用。
+            # 整数输出沿用旧版的两段量化（high_guard 返回 int16 后再进 breath_guard），
+            # 这样两个 mask 的计算与最终样本都与合并前逐位一致。
+            high_mixed, intermediate = first_guard_pass(data, dry, high_w, integer)
+            # mask 2：气声，在中间信号上判断（显式复刻旧顺序的副作用）。
+            breath_w = breath_weights(src, src_sr, intermediate, conv_sr) if breath_on else None
+            if breath_w is not None:
+                breath_stats = _guard_stats(breath_w, conv_sr)
+            # 两个 mask 都算完后再混合：并集权重见 union_guard_weights；混合仍按旧版
+            # 的先后两段执行，保证浮点舍入与量化结果逐样本不变。
+            if high_w is None and breath_w is None:
+                return conv, high_stats, breath_stats
+            if breath_w is None:
+                return high_mixed, high_stats, breath_stats
+            mixed = second_guard_pass(intermediate, dry, breath_w, integer)
+            return mixed, high_stats, breath_stats
         except Exception as error:
-            print("[rvc] 高音保护跳过：%s" % error, file=sys.stderr)
-            return conv
+            print("[rvc] 输出保护跳过：%s" % error, file=sys.stderr)
+            return conv, _empty_guard_stats(), _empty_guard_stats()
 
     def convert(req: dict) -> None:
+
+
         req_id = req.get("id")
         target = (req.get("voice") or "").strip() or default_voice
         fmt = (req.get("format") or "wav").lower()
@@ -1215,6 +2305,13 @@ def main() -> int:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "解码失败：%s" % error})
             return
         began = time.time()
+        silence_gate_on = _req_switch(req, "silenceGate", "RVC_SILENCE_GATE", "1")
+        breath_guard_on = _req_switch(req, "breathGuard", "RVC_BREATH_GUARD", "1")
+        high_guard_on = _req_switch(req, "highGuard", "RVC_HIGH_GUARD", "1")
+        high_rescue_on = _req_switch(req, "highRescue", "RVC_HIGH_RESCUE", "1")
+        silence_chunk_on = _req_switch(req, "silenceChunk", "RVC_SILENCE_CHUNK", "0")
+        octave_fix_on = _req_switch(req, "f0OctaveFix", "RVC_F0_OCTAVE_FIX", "0")
+        req_f0 = req_f0_method(req)
         try:
             result = run_vc(
                 source,
@@ -1222,6 +2319,11 @@ def main() -> int:
                 float(req.get("indexRate", 0.3)),
                 float(req.get("protect", 0.33)),
                 bool(req.get("chunk", 1)),
+                f0_curve=_request_f0_curve(req),
+                f0_method_override=req_f0,
+                silence_chunk=silence_chunk_on,
+                f0_octave_fix=octave_fix_on,
+                rescue_enabled=high_rescue_on,
             )
         except Exception:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": traceback.format_exc()[-1500:]})
@@ -1229,16 +2331,26 @@ def main() -> int:
         if not result or result[0] is None or result[1] is None:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": _last_line(result[0] if result else "没有可转换的音频")})
             return
-        # 高音幻觉保护：输出音高明显高于干声的帧换回干声；气声保护把低频嗡鸣换回干声；最后静音门。
-        result = (result[0], high_guard(result[1], src_mono, 16000, int(result[0]), pitch=int(req.get("pitch") or 0)))
-        result = (result[0], breath_guard(result[1], src_mono, 16000, int(result[0])))
-        result = (result[0], gate_vocal(result[1], src_mono, 16000, int(result[0])))
+        rescue_stats = result[2] if len(result) > 2 else _rescue_stats(enabled=high_rescue_on)
+        forced_frames = int(result[3]) if len(result) > 3 else 0
+        # 高音幻觉保护与气声保护合并成一套输出保护：先算两个 mask，再取并集混回干声；最后静音门。
+        conv, high_stats, breath_stats = output_guard(
+            result[1], src_mono, 16000, int(result[0]), pitch=int(req.get("pitch") or 0),
+            high_enabled=high_guard_on, breath_enabled=breath_guard_on,
+        )
+        result = (result[0], gate_vocal(conv, src_mono, 16000, int(result[0]), enabled=silence_gate_on))
         try:
             write_audio(req.get("output") or "", result[1], int(result[0]), fmt)
         except Exception:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": "写出失败：%s" % traceback.format_exc()[-800:]})
             return
-        emit({"type": "result", "id": req_id, "ok": True, "ms": int((time.time() - began) * 1000), "sampleRate": int(result[0])})
+        emit({
+            "type": "result", "id": req_id, "ok": True, "ms": int((time.time() - began) * 1000),
+            "sampleRate": int(result[0]),
+            "breathGuard": breath_stats, "highGuard": high_stats, "highRescue": rescue_stats,
+            "f0Method": req_f0, "silenceChunk": silence_chunk_on, "f0OctaveFix": octave_fix_on,
+            "f0ForcedFrames": forced_frames,
+        })
 
     def separate(req: dict) -> None:
         """只分离，不变声：给 `POST /convert?separator=uvr5` 与自检用。"""
@@ -1331,12 +2443,7 @@ def main() -> int:
                 separation["high"] = None
                 separation["highPath"] = ""
                 sep = None
-                try:
-                    import torch
-
-                    torch.cuda.empty_cache()
-                except Exception:
-                    pass
+                _flush_cuda()
                 try:
                     sep = get_separator()
                     vocals, instrumental = sep.separate(mix)
@@ -1351,44 +2458,203 @@ def main() -> int:
         if used_high:
             # 分离完成后立刻把 Mel-Band 放掉：后面 RVC 变声要显存，常驻 1 GB 会把
             # CUDA Graph / 长音频变声挤到 OOM；下次用再载入（实测约 5 秒）。
-            separation["high"] = None
-            separation["highPath"] = ""
             sep = None
-            try:
-                import torch
+            _release_separator(separation, "high")
+            _flush_cuda()
 
-                torch.cuda.empty_cache()
-            except Exception:
-                pass
+        full_vocals = vocals
+        lead = vocals
+        back = None
+        split_lead = bool(req.get("splitLead", SPLIT_LEAD_DEFAULT))
+        try:
+            back_gain = float(req.get("backGain", BACK_GAIN_DEFAULT))
+            if not np.isfinite(back_gain):
+                back_gain = BACK_GAIN_DEFAULT
+            back_gain = min(1.0, max(0.0, back_gain))
+        except (TypeError, ValueError):
+            back_gain = BACK_GAIN_DEFAULT
+        split_note = ""
+        lead_back_ratio_db = None
+        rescue_seconds = 0.0
+        if split_lead:
+            lead_sep = None
+            try:
+                lead_sep = get_lead_separator((req.get("karaokeModel") or "").strip())
+                lead, back = lead_sep.separate(full_vocals)
+            except Exception as error:
+                split_lead = False
+                split_note = str(error)[:200]
+                print("[rvc] 拆主唱不可用，已回退整轨人声：%s" % split_note, file=sys.stderr)
+            finally:
+                if lead_sep is not None:
+                    # 拆完立刻放掉：separation 缓存和局部变量都持有模型，只清字典不够
+                    # （实测进 VC 时仍有约 0.87 GB 常驻）；下次请求由 get_lead_separator 重建。
+                    lead_sep = None
+                    _release_separator(separation, "lead")
+                    _flush_cuda()
+            if split_lead and LEAD_RESCUE:
+                lead, back, rescued = _rescue_lead(lead, back, full_vocals, 44100)
+                rescue_seconds = float(sum(end - start for start, end in rescued))
+                if rescued:
+                    print("[rvc] lead rescue：%d 段 / %.2f 秒" % (len(rescued), rescue_seconds), file=sys.stderr)
+            if split_lead:
+                rms_lead = float(np.sqrt(np.mean(np.asarray(lead, dtype=np.float64) ** 2)))
+                rms_back = float(np.sqrt(np.mean(np.asarray(back, dtype=np.float64) ** 2)))
+                if rms_lead > 1e-8 and rms_back > 1e-8:
+                    lead_back_ratio_db = 20.0 * float(np.log10(rms_lead / rms_back))
+                print("[rvc] 拆主唱：lead RMS %.5f / back RMS %.5f / 比例 %.2f dB"
+                      % (rms_lead, rms_back, lead_back_ratio_db or 0.0), file=sys.stderr)
+                print("[rvc] RVC 只读 lead（%.2f 秒）；back（%.2f 秒）不进入模型，仅按 %.2f 回混"
+                      % (lead.shape[1] / 44100.0, back.shape[1] / 44100.0, back_gain), file=sys.stderr)
+
+        # 去混响：在拆主唱 / rescue 之后、写 stems/vocals.wav 与进 RVC 之前处理 lead。
+        # splitLead 关闭时 lead 就是整条 vocals，因此清唱模式同样生效。
+        # 任何失败（权重缺失、显存不足、CUDA 不可用、推理异常）都保留原始 lead 继续出成品。
+        dereverb_on = bool(req.get("dereverb", DEREVERB_DEFAULT))
+        try:
+            dereverb_strength = float(req.get("dereverbStrength", DEREVERB_STRENGTH_DEFAULT))
+            if not np.isfinite(dereverb_strength):
+                dereverb_strength = DEREVERB_STRENGTH_DEFAULT
+        except (TypeError, ValueError):
+            dereverb_strength = DEREVERB_STRENGTH_DEFAULT
+        dereverb_strength = min(1.0, max(0.0, dereverb_strength))
+        dereverb_applied = False
+        dereverb_note = ""
+        dereverb_ms = 0
+        if dereverb_on and dereverb_strength > 0.0:
+            dereverb_began = time.time()
+            dereverb_sep = None
+            try:
+                dereverb_sep = get_dereverb_separator((req.get("dereverbModel") or "").strip())
+                processed = np.asarray(dereverb_sep.separate(lead, dereverb_strength), dtype=np.float32)
+                if processed.ndim == 1:
+                    processed = processed[None, :]
+                n_lead = lead.shape[1]
+                if processed.shape[0] != lead.shape[0] or processed.shape[1] != n_lead:
+                    raise RuntimeError("去混响输出形状 %s 与输入 %s 不一致" % (processed.shape, lead.shape))
+                if not np.all(np.isfinite(processed)):
+                    raise RuntimeError("去混响输出含 NaN/Inf")
+                lead = processed
+                dereverb_applied = True
+                print("[rvc] 去混响：强度 %.2f，%d 样本，耗时 %d ms"
+                      % (dereverb_strength, n_lead, int((time.time() - dereverb_began) * 1000)), file=sys.stderr)
+            except Exception as error:
+                dereverb_note = str(error)[:200]
+                print("[rvc] 去混响不可用，已用原始人声继续：%s" % dereverb_note, file=sys.stderr)
+            finally:
+                if dereverb_sep is not None:
+                    # 和拆主唱一样：局部引用 + 缓存一起断，再回收显存。
+                    # 下次请求由 get_dereverb_separator 按路径重建。
+                    dereverb_sep = None
+                    _release_separator(separation, "dereverb")
+                    _flush_cuda()
+            dereverb_ms = int((time.time() - dereverb_began) * 1000)
 
         stem_dir = (req.get("sessionDir") or "").strip()
         if stem_dir:
             # 会话模式：分轨落在 session 里，任务结束也不删。
             vocal_path = os.path.join(stem_dir, "stems", "vocals.wav")
             inst_path = os.path.join(stem_dir, "stems", "inst.wav")
+            back_path = os.path.join(stem_dir, "stems", "back.wav")
         else:
             vocal_path = source + ".vocals.wav"
             inst_path = ""
+            back_path = ""
         try:
             import soundfile as sf
 
             os.makedirs(os.path.dirname(os.path.abspath(vocal_path)), exist_ok=True)
-            sf.write(vocal_path, vocals.T, 44100, subtype="FLOAT")
+            sf.write(vocal_path, lead.T, 44100, subtype="FLOAT")
             if inst_path:
                 os.makedirs(os.path.dirname(os.path.abspath(inst_path)), exist_ok=True)
                 sf.write(inst_path, instrumental.T, 44100, subtype="FLOAT")
+            if split_lead and back_path:
+                os.makedirs(os.path.dirname(os.path.abspath(back_path)), exist_ok=True)
+                sf.write(back_path, back.T, 44100, subtype="FLOAT")
         except Exception:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": "写出人声失败：%s" % traceback.format_exc()[-800:]})
             return
 
+        # 本次请求的开关与跟踪器：自动定调与真正转换必须用同一个 f0 跟踪器。
+        silence_gate_on = _req_switch(req, "silenceGate", "RVC_SILENCE_GATE", "1")
+        breath_guard_on = _req_switch(req, "breathGuard", "RVC_BREATH_GUARD", "1")
+        high_guard_on = _req_switch(req, "highGuard", "RVC_HIGH_GUARD", "1")
+        high_rescue_on = _req_switch(req, "highRescue", "RVC_HIGH_RESCUE", "1")
+        silence_chunk_on = _req_switch(req, "silenceChunk", "RVC_SILENCE_CHUNK", "0")
+        octave_fix_on = _req_switch(req, "f0OctaveFix", "RVC_F0_OCTAVE_FIX", "0")
+        req_f0 = req_f0_method(req)
+
+        # 自动定调：先测 lead（拆主唱后 vocals.wav 就是 lead）的音高，再按每个音色的沙哑度表
+        # 选整首移动的半音数。伴奏按 dsh 的 backing_shift 只移最近方向（±6 内，差整八度仍在调上）。
+        pitch = int(req.get("pitch") or 0)
+        auto_key_info = None
+        if bool(req.get("autoKey", 0)):
+            auto_key_began = time.time()
+            try:
+                from hoarse import backing_shift, choose_key
+
+                f0 = _key_f0(vocal_path, req_f0)
+                picked = choose_key(f0, req.get("hoarseTable") or [])
+                key = int(picked["key"])
+                move = int(backing_shift(key))
+                shifted_inst = _shift_stem(instrumental, 44100, move) if move else instrumental
+                if shifted_inst is None:
+                    raise RuntimeError("伴奏移调失败")
+                shifted_back = None
+                if split_lead and back is not None and move:
+                    shifted_back = _shift_stem(back, 44100, move)
+                    if shifted_back is None:
+                        raise RuntimeError("和声移调失败")
+                instrumental = shifted_inst
+                if shifted_back is not None:
+                    back = shifted_back
+                if move and stem_dir:
+                    sf.write(inst_path, instrumental.T, 44100, subtype="FLOAT")
+                    if split_lead and back is not None and back_path:
+                        sf.write(back_path, back.T, 44100, subtype="FLOAT")
+                pitch = key
+                auto_key_info = {
+                    "applied": True,
+                    "key": key,
+                    "shift": key,
+                    "backingShift": move,
+                    "medianHz": round(float(picked.get("medianHz") or 0), 1),
+                    "score": picked.get("score"),
+                    "notes": int(picked.get("notes") or 0),
+                    "scores": picked.get("scores") or {},
+                    "tableSource": req.get("hoarseTableSource") or "default",
+                    "f0Method": req_f0,
+                    "note": "",
+                    "ms": int((time.time() - auto_key_began) * 1000),
+                }
+                print("[rvc] 自动定调：移 %+d 半音（伴奏 %+d），原唱中位 %.0f Hz，沙哑度 %s，跟踪器 %s"
+                      % (key, move, float(picked.get("medianHz") or 0), picked.get("score"), req_f0),
+                      file=sys.stderr)
+            except Exception as error:
+                auto_key_info = {
+                    "applied": False, "key": 0, "shift": 0, "backingShift": 0,
+                    "medianHz": 0, "score": None, "notes": 0, "scores": {},
+                    "tableSource": req.get("hoarseTableSource") or "default",
+                    "f0Method": req_f0,
+                    "note": "自动定调失败，已沿用面板变调：%s" % str(error)[:200],
+                    "ms": int((time.time() - auto_key_began) * 1000),
+                }
+                print("[rvc] %s" % auto_key_info["note"], file=sys.stderr)
+
         convert_began = time.time()
+        active_ratio = _active_ratio(full_vocals, 44100)
         try:
             result = run_vc(
                 vocal_path,
-                int(req.get("pitch") or 0),
+                pitch,
                 float(req.get("indexRate", 0.3)),
                 float(req.get("protect", 0.33)),
                 bool(req.get("chunk", 1)),
+                f0_curve=_request_f0_curve(req),
+                f0_method_override=req_f0,
+                silence_chunk=silence_chunk_on,
+                f0_octave_fix=octave_fix_on,
+                rescue_enabled=high_rescue_on,
             )
         except Exception:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": traceback.format_exc()[-1500:]})
@@ -1402,6 +2668,8 @@ def main() -> int:
         if not result or result[0] is None or result[1] is None:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": _last_line(result[0] if result else "没有可转换的音频")})
             return
+        rescue_stats = result[2] if len(result) > 2 else _rescue_stats(enabled=high_rescue_on)
+        forced_frames = int(result[3]) if len(result) > 3 else 0
         convert_ms = int((time.time() - convert_began) * 1000)
 
         # 会话模式额外记两个数：后续区间重跑复现音量、重混沿用同一电平比例。
@@ -1410,7 +2678,7 @@ def main() -> int:
             try:
                 input_peak = float(np.abs(load_audio(vocal_path, 16000)).max())
             except Exception:
-                input_peak = float(np.abs(vocals).max())
+                input_peak = float(np.abs(lead).max())
 
         try:
             conv_sr, conv = int(result[0]), np.asarray(result[1])
@@ -1422,22 +2690,34 @@ def main() -> int:
             n = instrumental.shape[1]
             conv = conv[:n] if conv.size >= n else np.pad(conv, (0, n - conv.size))
             # 电平比例按「未门控」的 RMS 算，否则静音被压掉会让整首歌人声变大。
-            conv = high_guard(conv, vocals.mean(axis=0), 44100, 44100, pitch=int(req.get("pitch") or 0))
-            conv = breath_guard(conv, vocals.mean(axis=0), 44100, 44100)
+            lead_mono = lead.mean(axis=0)
+            conv, high_stats, breath_stats = output_guard(
+                conv, lead_mono, 44100, 44100, pitch=pitch,
+                high_enabled=high_guard_on, breath_enabled=breath_guard_on,
+            )
             rms_conv_raw = float(np.sqrt(np.mean(conv.astype(np.float64) ** 2)))
-            conv = gate_vocal(conv, vocals.mean(axis=0), 44100, 44100)
+            conv = gate_vocal(conv, lead_mono, 44100, 44100, enabled=silence_gate_on)
             if stem_dir:
                 conv_path = os.path.join(stem_dir, "vocals", "conv.wav")
                 os.makedirs(os.path.dirname(os.path.abspath(conv_path)), exist_ok=True)
                 sf.write(conv_path, conv, 44100, subtype="FLOAT")
             # 电平对齐：RVC 输出被峰值归一化过，直接叠会盖过伴奏；按原人声的 RMS 比例把音量拉回来。
-            rms_vocal = float(np.sqrt(np.mean(vocals ** 2)))
+            rms_vocal = float(np.sqrt(np.mean(np.asarray(lead, dtype=np.float64) ** 2)))
             rms_conv = rms_conv_raw
             ratio = 1.0 if rms_vocal < 1e-5 or rms_conv < 1e-5 else min(4.0, max(0.25, rms_vocal / rms_conv))
             gain = ratio * (10 ** (float(req.get("vocalGain") or 0) / 20.0))
             with_bgm = bool(req.get("withBgm", True))
+            back_mix = None
+            if split_lead and back is not None:
+                back_mix = np.asarray(back, dtype=np.float32)
+                if back_mix.shape[1] < n:
+                    back_mix = np.pad(back_mix, ((0, 0), (0, n - back_mix.shape[1])))
+                elif back_mix.shape[1] > n:
+                    back_mix = back_mix[:, :n]
             if with_bgm:
                 out = instrumental + np.tile(conv, (2, 1)) * gain
+                if back_mix is not None:
+                    out = out + back_mix * back_gain
                 peak = float(np.abs(out).max())
                 scale = 1.0
                 if peak > 0.99:
@@ -1445,8 +2725,10 @@ def main() -> int:
                     out *= scale
                 write_audio(req.get("output") or "", out.T, 44100, fmt)
             else:
-                # 清唱：只保留人声，但用与翻唱版相同的 rmsRatio / vocalGain 和峰值保护。
+                # 清唱：lead 走 RVC，back 原样按比例补回；响度与翻唱版用同一 rmsRatio / vocalGain。
                 clean = conv * gain
+                if back_mix is not None:
+                    clean = clean + back_mix.mean(axis=0) * back_gain
                 peak = float(np.abs(clean).max())
                 scale = 1.0
                 if peak > 0.99:
@@ -1463,16 +2745,35 @@ def main() -> int:
             "ok": True,
             "ms": int((time.time() - began) * 1000),
             "sampleRate": 44100,
-            "stages": {"separate": separate_ms, "convert": convert_ms,
-                       "mix": int((time.time() - began) * 1000) - separate_ms - convert_ms},
+            "stages": {"separate": separate_ms, "dereverb": dereverb_ms, "convert": convert_ms,
+                       "mix": int((time.time() - began) * 1000) - separate_ms - dereverb_ms - convert_ms},
             "peakScale": round(scale, 3),
             "inputPeak": round(input_peak, 4),
             "modelSampleRate": int(conv_sr),
             "rmsRatio": round(ratio, 4),
             "withBgm": with_bgm,
+            "pitch": pitch,
+            "autoKey": auto_key_info,
             "durationSec": round(n / 44100.0, 3),
             "separator": "mel_band" if used_high else "mdx",
             "separatorNote": note,
+            "splitLead": split_lead,
+            "backGain": round(back_gain, 3) if split_lead else None,
+            "leadBackRatioDb": round(lead_back_ratio_db, 2) if lead_back_ratio_db is not None else None,
+            "leadRescueSec": round(rescue_seconds, 2),
+            "splitNote": split_note,
+            "dereverb": dereverb_applied,
+            "dereverbStrength": round(dereverb_strength, 3),
+            "dereverbMs": dereverb_ms,
+            "dereverbNote": dereverb_note,
+            "activeRatio": round(active_ratio, 3) if active_ratio is not None else None,
+            "breathGuard": breath_stats,
+            "highGuard": high_stats,
+            "highRescue": rescue_stats,
+            "f0Method": req_f0,
+            "silenceChunk": silence_chunk_on,
+            "f0OctaveFix": octave_fix_on,
+            "f0ForcedFrames": forced_frames,
         })
 
     def reconvert(req: dict) -> None:
@@ -1533,6 +2834,13 @@ def main() -> int:
             return
 
         began = time.time()
+        silence_gate_on = _req_switch(req, "silenceGate", "RVC_SILENCE_GATE", "1")
+        breath_guard_on = _req_switch(req, "breathGuard", "RVC_BREATH_GUARD", "1")
+        high_guard_on = _req_switch(req, "highGuard", "RVC_HIGH_GUARD", "1")
+        high_rescue_on = _req_switch(req, "highRescue", "RVC_HIGH_RESCUE", "1")
+        silence_chunk_on = _req_switch(req, "silenceChunk", "RVC_SILENCE_CHUNK", "0")
+        octave_fix_on = _req_switch(req, "f0OctaveFix", "RVC_F0_OCTAVE_FIX", "0")
+        req_f0 = req_f0_method(req)
         try:
             result = run_vc(
                 stem,
@@ -1540,6 +2848,11 @@ def main() -> int:
                 float(req.get("indexRate", 0.3)),
                 float(req.get("protect", 0.33)),
                 bool(req.get("chunk", 1)),
+                f0_curve=_request_f0_curve(req),
+                f0_method_override=req_f0,
+                silence_chunk=silence_chunk_on,
+                f0_octave_fix=octave_fix_on,
+                rescue_enabled=high_rescue_on,
             )
         except Exception:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": traceback.format_exc()[-1500:]})
@@ -1548,6 +2861,10 @@ def main() -> int:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": _last_line(result[0] if result else "没有可转换的音频")})
             return
 
+        rescue_stats = result[2] if len(result) > 2 else _rescue_stats(enabled=high_rescue_on)
+        forced_frames = int(result[3]) if len(result) > 3 else 0
+        high_stats = _empty_guard_stats()
+        breath_stats = _empty_guard_stats()
         conv_sr, conv = int(result[0]), np.asarray(result[1])
         if conv.ndim > 1:
             conv = conv.mean(axis=1)
@@ -1567,9 +2884,11 @@ def main() -> int:
             if getattr(_stem, "ndim", 1) > 1:
                 _stem = _stem.mean(axis=1)
             _stem_f = np.asarray(_stem, dtype=np.float32)
-            conv = high_guard(conv, _stem_f, 44100, 44100, pitch=int(req.get("pitch") or 0))
-            conv = breath_guard(conv, _stem_f, 44100, 44100)
-            conv = gate_vocal(conv, _stem_f, 44100, 44100)
+            conv, high_stats, breath_stats = output_guard(
+                conv, _stem_f, 44100, 44100, pitch=int(req.get("pitch") or 0),
+                high_enabled=high_guard_on, breath_enabled=breath_guard_on,
+            )
+            conv = gate_vocal(conv, _stem_f, 44100, 44100, enabled=silence_gate_on)
         except Exception:
             pass
 
@@ -1608,6 +2927,13 @@ def main() -> int:
             "durationSec": round(inst_frames / 44100.0, 3),
             "rmsRatio": round(ratio, 4),
             "backupPath": backup_path,
+            "breathGuard": breath_stats,
+            "highGuard": high_stats,
+            "highRescue": rescue_stats,
+            "f0Method": req_f0,
+            "silenceChunk": silence_chunk_on,
+            "f0OctaveFix": octave_fix_on,
+            "f0ForcedFrames": forced_frames,
         })
 
     def remix(req: dict) -> None:
@@ -1626,6 +2952,7 @@ def main() -> int:
             return
         vocals = req.get("vocals") or ""
         inst = req.get("inst") or ""
+        back = (req.get("back") or "").strip()
         output = req.get("output") or ""
         if not output:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "error": "缺少输出路径"})
@@ -1634,14 +2961,23 @@ def main() -> int:
             if not path or not os.path.isfile(path):
                 emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "读不到音频：%s" % path})
                 return
+        if back and not os.path.isfile(back):
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "读不到和声分轨：%s" % back})
+            return
 
         began = time.time()
         try:
+            import contextlib
+
             ratio = float(req.get("rmsRatio") or 1.0)
             if not np.isfinite(ratio) or ratio <= 0:
                 ratio = 1.0
             vgain = ratio * (10 ** (float(req.get("vocalGain") or 0) / 20.0))
             igain = 10 ** (float(req.get("instGain") or 0) / 20.0)
+            bgain = float(req.get("backGain", BACK_GAIN_DEFAULT))
+            if not np.isfinite(bgain):
+                bgain = BACK_GAIN_DEFAULT
+            bgain = min(1.0, max(0.0, bgain))
             fade_in = max(0.0, float(req.get("fadeIn") or 0))
             fade_out = max(0.0, float(req.get("fadeOut") or 0))
             # 段落静音只作用于人声：区间内把 mono 乘 0，伴奏保持原样。
@@ -1655,8 +2991,10 @@ def main() -> int:
                     muted.append((start, end))
             block = 1 << 20
 
-            with sf.SoundFile(inst) as fi, sf.SoundFile(vocals) as fv:
-                if int(fi.samplerate) != 44100 or int(fv.samplerate) != 44100:
+            back_ctx = sf.SoundFile(back) if back else contextlib.nullcontext()
+            with sf.SoundFile(inst) as fi, sf.SoundFile(vocals) as fv, back_ctx as fb:
+                if int(fi.samplerate) != 44100 or int(fv.samplerate) != 44100 or (
+                        fb is not None and int(fb.samplerate) != 44100):
                     raise ValueError("混音只支持 44.1 kHz 的会话文件")
                 total = int(fi.frames)
                 if total <= 0:
@@ -1666,6 +3004,8 @@ def main() -> int:
                 def blocks():
                     fi.seek(0)
                     fv.seek(0)
+                    if fb is not None:
+                        fb.seek(0)
                     pos = 0
                     while pos < total:
                         n = min(block, total - pos)
@@ -1674,13 +3014,24 @@ def main() -> int:
                         if b.shape[0] < n:
                             b = np.pad(b, ((0, n - b.shape[0]), (0, 0)))
                         mono = b.mean(axis=1).astype(np.float64)
+                        if fb is not None:
+                            c = fb.read(n, dtype="float32", always_2d=True)
+                            if c.shape[0] < n:
+                                c = np.pad(c, ((0, n - c.shape[0]), (0, 0)))
+                            if c.shape[1] == 1:
+                                c = np.repeat(c, 2, axis=1)
+                            c = c[:, :2].astype(np.float64)
+                        else:
+                            c = None
                         if muted:
                             t = (np.arange(pos, pos + n, dtype=np.float64) + 0.5) / 44100.0
                             gate = np.ones(n, dtype=np.float64)
                             for start, end in muted:
                                 gate[(t >= start) & (t < end)] = 0.0
                             mono = mono * gate
-                        yield pos, a.astype(np.float64), mono
+                            if c is not None:
+                                c = c * gate[:, None]
+                        yield pos, a.astype(np.float64), mono, c
                         pos += n
 
                 def weights(pos: int, n: int):
@@ -1692,20 +3043,23 @@ def main() -> int:
                         w = np.minimum(w, np.clip((duration - t) / fade_out, 0.0, 1.0))
                     return w
 
-                def mixed(pos: int, a, mono):
-                    return (a * igain + np.tile(mono[:, None], (1, 2)) * vgain) * weights(pos, a.shape[0])[:, None]
+                def mixed(pos: int, a, mono, c):
+                    out = a * igain + np.tile(mono[:, None], (1, 2)) * vgain
+                    if c is not None:
+                        out = out + c * bgain
+                    return out * weights(pos, a.shape[0])[:, None]
 
                 # 第一遍只找峰值：先限幅再写，避免整首削波。
                 peak = 0.0
-                for pos, a, mono in blocks():
-                    peak = max(peak, float(np.abs(mixed(pos, a, mono)).max()))
+                for pos, a, mono, c in blocks():
+                    peak = max(peak, float(np.abs(mixed(pos, a, mono, c)).max()))
                 scale = 0.99 / peak if peak > 0.99 else 1.0
 
                 os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
                 tmp = output + ".tmp.wav"
                 with sf.SoundFile(tmp, "w", samplerate=44100, channels=2, subtype="PCM_16") as sink:
-                    for pos, a, mono in blocks():
-                        sink.write((np.clip(mixed(pos, a, mono), -1.0, 1.0) * scale).astype(np.float32))
+                    for pos, a, mono, c in blocks():
+                        sink.write((np.clip(mixed(pos, a, mono, c), -1.0, 1.0) * scale).astype(np.float32))
                 if fmt == "wav":
                     os.replace(tmp, output)
                 else:
@@ -1726,6 +3080,7 @@ def main() -> int:
             "sampleRate": 44100,
             "peakScale": round(scale, 3),
             "durationSec": round(duration, 3),
+            "backGain": round(bgain, 3) if back else None,
         })
 
     def vocal_only(req: dict) -> None:
@@ -1739,6 +3094,7 @@ def main() -> int:
 
         req_id = req.get("id")
         vocals = req.get("vocals") or ""
+        back = (req.get("back") or "").strip()
         output = req.get("output") or ""
         fmt = (req.get("format") or "wav").lower()
         if fmt not in ("wav", "mp3"):
@@ -1750,13 +3106,22 @@ def main() -> int:
         if not vocals or not os.path.isfile(vocals):
             emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "读不到人声：%s" % vocals})
             return
+        if back and not os.path.isfile(back):
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "读不到和声分轨：%s" % back})
+            return
 
         began = time.time()
         try:
+            import contextlib
+
             ratio = float(req.get("rmsRatio") or 1.0)
             if not np.isfinite(ratio) or ratio <= 0:
                 ratio = 1.0
             vgain = ratio * (10 ** (float(req.get("vocalGain") or 0) / 20.0))
+            bgain = float(req.get("backGain", BACK_GAIN_DEFAULT))
+            if not np.isfinite(bgain):
+                bgain = BACK_GAIN_DEFAULT
+            bgain = min(1.0, max(0.0, bgain))
             fade_in = max(0.0, float(req.get("fadeIn") or 0))
             fade_out = max(0.0, float(req.get("fadeOut") or 0))
             muted = []
@@ -1769,8 +3134,9 @@ def main() -> int:
                     muted.append((start, end))
             block = 1 << 20
 
-            with sf.SoundFile(vocals) as fv:
-                if int(fv.samplerate) != 44100:
+            back_ctx = sf.SoundFile(back) if back else contextlib.nullcontext()
+            with sf.SoundFile(vocals) as fv, back_ctx as fb:
+                if int(fv.samplerate) != 44100 or (fb is not None and int(fb.samplerate) != 44100):
                     raise ValueError("清唱只支持 44.1 kHz 的会话文件")
                 total = int(fv.frames)
                 if total <= 0:
@@ -1779,18 +3145,29 @@ def main() -> int:
 
                 def blocks():
                     fv.seek(0)
+                    if fb is not None:
+                        fb.seek(0)
                     pos = 0
                     while pos < total:
                         n = min(block, total - pos)
                         data = fv.read(n, dtype="float32", always_2d=True)
                         mono = data.mean(axis=1).astype(np.float64)
+                        if fb is not None:
+                            c = fb.read(n, dtype="float32", always_2d=True)
+                            if c.shape[0] < n:
+                                c = np.pad(c, ((0, n - c.shape[0]), (0, 0)))
+                            back_mono = c.mean(axis=1).astype(np.float64)
+                        else:
+                            back_mono = None
                         if muted:
                             t = (np.arange(pos, pos + n, dtype=np.float64) + 0.5) / 44100.0
                             gate = np.ones(n, dtype=np.float64)
                             for start, end in muted:
                                 gate[(t >= start) & (t < end)] = 0.0
                             mono = mono * gate
-                        yield pos, mono
+                            if back_mono is not None:
+                                back_mono = back_mono * gate
+                        yield pos, mono, back_mono
                         pos += n
 
                 def weights(pos: int, n: int):
@@ -1802,19 +3179,22 @@ def main() -> int:
                         w = np.minimum(w, np.clip((duration - t) / fade_out, 0.0, 1.0))
                     return w
 
-                def shaped(pos: int, mono):
-                    return mono * vgain * weights(pos, mono.shape[0])
+                def shaped(pos: int, mono, back_mono):
+                    out = mono * vgain
+                    if back_mono is not None:
+                        out = out + back_mono * bgain
+                    return out * weights(pos, mono.shape[0])
 
                 peak = 0.0
-                for pos, mono in blocks():
-                    peak = max(peak, float(np.abs(shaped(pos, mono)).max()))
+                for pos, mono, back_mono in blocks():
+                    peak = max(peak, float(np.abs(shaped(pos, mono, back_mono)).max()))
                 scale = 0.99 / peak if peak > 0.99 else 1.0
 
                 os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
                 tmp = output + ".tmp.wav"
                 with sf.SoundFile(tmp, "w", samplerate=44100, channels=1, subtype="PCM_16") as sink:
-                    for pos, mono in blocks():
-                        sink.write(np.clip(shaped(pos, mono) * scale, -1.0, 1.0).astype(np.float32))
+                    for pos, mono, back_mono in blocks():
+                        sink.write(np.clip(shaped(pos, mono, back_mono) * scale, -1.0, 1.0).astype(np.float32))
                 if fmt == "wav":
                     os.replace(tmp, output)
                 else:
@@ -1836,6 +3216,7 @@ def main() -> int:
             "channels": 1,
             "peakScale": round(scale, 3),
             "durationSec": round(duration, 3),
+            "backGain": round(bgain, 3) if back else None,
         })
 
     def convert_range(req: dict) -> None:
@@ -1935,6 +3316,15 @@ def main() -> int:
             g = gcd(int(window_sr), out_sr)
             mono = resample_poly(mono, out_sr // g, int(window_sr) // g).astype(np.float32)
 
+        # 编辑曲线是整首时间轴上的 10 ms 帧；按窗口起点切出这一段的曲线。
+        source_curve = _request_f0_curve(req)
+        window_curve = None
+        if source_curve is not None:
+            first = max(0, int(round(win_start_sec * 100.0)))
+            last = min(int(source_curve.size), int(round(win_end_sec * 100.0)) + 1)
+            if last > first:
+                window_curve = source_curve[first:last]
+
         # 选区在窗口里的起点；模型输出与输入窗口等长，按这个偏移取回 [a, b)。
         offset = max(0, int(round(a - win_start_sec * out_sr)))
         target_peak = 0.0
@@ -1947,17 +3337,32 @@ def main() -> int:
             factor = min(1.0, target_peak / input_peak)
 
         began = time.time()
+        high_guard_on = _req_switch(req, "highGuard", "RVC_HIGH_GUARD", "1")
+        breath_guard_on = _req_switch(req, "breathGuard", "RVC_BREATH_GUARD", "1")
+        high_rescue_on = _req_switch(req, "highRescue", "RVC_HIGH_RESCUE", "1")
+        silence_chunk_on = _req_switch(req, "silenceChunk", "RVC_SILENCE_CHUNK", "0")
+        octave_fix_on = _req_switch(req, "f0OctaveFix", "RVC_F0_OCTAVE_FIX", "0")
+        req_f0 = req_f0_method(req)
         warm = tempfile.mkdtemp(prefix="rvc-range-")
         win_path = os.path.join(warm, "window.wav")
         try:
             sf.write(win_path, mono, out_sr, subtype="PCM_16")
-            # run_vc 直接返回 (sampleRate, int16 波形)；失败时第二项是 None。
-            sample_rate, piece = run_vc(
+            # run_vc 返回 (sampleRate, int16 波形, 高音补救统计, 强制保留帧数)；失败时第二项是 None。
+            sample_rate, piece, rescue_stats, forced_frames = run_vc(
                 win_path,
                 int(as_float(req.get("pitch"), 0)),
                 as_float(req.get("indexRate"), 0.3),
                 as_float(req.get("protect"), 0.33),
                 True,
+                f0_curve=window_curve,
+                f0_method_override=req_f0,
+                silence_chunk=silence_chunk_on,
+                f0_octave_fix=octave_fix_on,
+                rescue_enabled=high_rescue_on,
+                forced_span=(
+                    max(0, int(round((start_sec - win_start_sec) * 100.0))),
+                    max(0, int(round((end_sec - win_start_sec) * 100.0))),
+                ),
             )
         except Exception:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": traceback.format_exc()[-1500:]})
@@ -1976,9 +3381,13 @@ def main() -> int:
             g = gcd(model_sr, out_sr)
             piece = resample_poly(piece, out_sr // g, model_sr // g).astype(np.float32)
         # 选段重跑也走高音幻觉保护与气声保护（干声窗口与输出窗口同起点、同采样率）。
+        high_stats = _empty_guard_stats()
+        breath_stats = _empty_guard_stats()
         try:
-            piece = high_guard(piece, mono, out_sr, out_sr, pitch=int(as_float(req.get("pitch"), 0)))
-            piece = breath_guard(piece, mono, out_sr, out_sr)
+            piece, high_stats, breath_stats = output_guard(
+                piece, mono, out_sr, out_sr, pitch=int(as_float(req.get("pitch"), 0)),
+                high_enabled=high_guard_on, breath_enabled=breath_guard_on,
+            )
         except Exception as error:
             print("[rvc] 选段气声保护跳过：%s" % error, file=sys.stderr)
         piece = piece[offset:offset + expected] if piece.size > offset else np.zeros(0, dtype=np.float32)
@@ -2019,6 +3428,13 @@ def main() -> int:
             "peakFactor": round(factor, 4),
             "backedUp": backed_up,
             "spliced": {"start": a, "end": b, "expected": expected},
+            "breathGuard": breath_stats,
+            "highGuard": high_stats,
+            "highRescue": rescue_stats,
+            "f0Method": req_f0,
+            "silenceChunk": silence_chunk_on,
+            "f0OctaveFix": octave_fix_on,
+            "f0ForcedFrames": forced_frames,
         })
 
     def peaks(req: dict) -> None:
@@ -2172,6 +3588,101 @@ def main() -> int:
             "durationSec": round(frames / 100.0, 3),
         })
 
+    def measure_hoarse(req: dict) -> None:
+        """测量一个音色的沙哑度表：同一段干声按多个半音移调跑 RVC，再按输出音高统计 HNR<10 的帧占比。
+
+        只给离线工具用（`scripts/hoarse.mts`），每次翻唱不会走这里。结果由工具落盘缓存。
+        """
+        import numpy as np
+
+        req_id = req.get("id")
+        source = req.get("input") or ""
+        if not source or not os.path.isfile(source):
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "读不到测量音频：%s" % source})
+            return
+        target = (req.get("voice") or "").strip() or default_voice
+        try:
+            load_voice(target)
+        except Exception as error:
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "error": str(error)})
+            return
+        raw_shifts = req.get("shifts")
+        if not isinstance(raw_shifts, list) or not raw_shifts:
+            raw_shifts = list(range(-12, 20))
+        shifts = []
+        for value in raw_shifts:
+            try:
+                shift = int(value)
+            except (TypeError, ValueError):
+                continue
+            if -24 <= shift <= 24:
+                shifts.append(shift)
+        if not shifts:
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "error": "移调列表为空"})
+            return
+        index_rate = float(req.get("indexRate", 0.3))
+        protect = float(req.get("protect", 0.33))
+        try:
+            from hoarse import HOARSE_LEN, measure_hnr
+        except Exception:
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": traceback.format_exc()[-800:]})
+            return
+
+        counts = [0] * HOARSE_LEN
+        hoarse = [0] * HOARSE_LEN
+        frames = 0
+        per_shift = []
+        began = time.time()
+        for shift in shifts:
+            start = time.time()
+            try:
+                result = run_vc(source, shift, index_rate, protect, False, _rescue=False)
+            except Exception:
+                per_shift.append({"shift": shift, "error": traceback.format_exc()[-400:]})
+                continue
+            if not result or result[0] is None or result[1] is None:
+                per_shift.append({"shift": shift, "error": _last_line(result[0] if result else "没有可转换的音频")})
+                continue
+            sample_rate, wave = int(result[0]), np.asarray(result[1])
+            if wave.ndim > 1:
+                wave = wave.mean(axis=1)
+            wave = wave.astype(np.float32) / 32768.0 if wave.dtype.kind in "iu" else wave.astype(np.float32)
+            try:
+                local_counts, local_hoarse, voiced = measure_hnr(wave, sample_rate)
+            except Exception:
+                per_shift.append({"shift": shift, "error": traceback.format_exc()[-400:]})
+                continue
+            for index in range(HOARSE_LEN):
+                counts[index] += local_counts[index]
+                hoarse[index] += local_hoarse[index]
+            frames += voiced
+            per_shift.append({
+                "shift": shift,
+                "ms": int((time.time() - start) * 1000),
+                "frames": voiced,
+            })
+            print("[rvc] 沙哑度测量 %s：移 %+d 半音，%d 个有声帧" % (target, shift, voiced), file=sys.stderr)
+
+        if frames <= 0:
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer",
+                  "error": "没有测到有声帧；换一段更长的干声或检查模型"})
+            return
+        emit({
+            "type": "result",
+            "id": req_id,
+            "ok": True,
+            "ms": int((time.time() - began) * 1000),
+            "sampleRate": 44100,
+            "hoarse": {
+                "from": 42,
+                "thresholdDb": 10.0,
+                "counts": counts,
+                "hoarse": hoarse,
+                "frames": frames,
+                "shifts": per_shift,
+            },
+        })
+
     def master(req: dict) -> None:
         """母带：按 EBU R128 目标响度整体增益，再只对超过真峰值上限的峰做限幅。
 
@@ -2249,6 +3760,7 @@ def main() -> int:
             "peaks": peaks,
             "restoreRange": restore_range,
             "f0": export_f0,
+            "hoarse": measure_hoarse,
             "master": master,
         }.get(op)
         if not handler:

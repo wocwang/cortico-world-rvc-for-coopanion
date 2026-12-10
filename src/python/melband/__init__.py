@@ -1,3 +1,3 @@
-from .infer import MelBandSeparator
+from .infer import DereverbSeparator, KaraokeSeparator, MelBandSeparator
 
-__all__ = ["MelBandSeparator"]
+__all__ = ["MelBandSeparator", "KaraokeSeparator", "DereverbSeparator"]

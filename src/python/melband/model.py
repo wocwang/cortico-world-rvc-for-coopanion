@@ -588,3 +588,134 @@ class MelBandRoformer(Module):
             return total_loss
 
         return total_loss, (loss, multi_stft_resolution_loss)
+
+
+class BSRoformer(Module):
+    """BS-RoFormer（非 Mel 分带）推理结构。
+
+    与上面的 MelBandRoformer 共用 BandSplit / MaskEstimator / Transformer，
+    区别只是分带按显式 freqs_per_bands 连续切分，并在所有层之后接一个 final_norm。
+    对应 anvuew/karaoke_bs_roformer 的权重布局。
+    """
+
+    def __init__(
+            self,
+            dim,
+            *,
+            depth,
+            stereo=True,
+            num_stems=1,
+            time_transformer_depth=1,
+            freq_transformer_depth=1,
+            freqs_per_bands: Tuple[int, ...],
+            dim_head=64,
+            heads=8,
+            attn_dropout=0.,
+            ff_dropout=0.,
+            flash_attn=True,
+            stft_n_fft=2048,
+            stft_hop_length=512,
+            stft_win_length=2048,
+            stft_normalized=False,
+            mask_estimator_depth=1,
+    ):
+        super().__init__()
+
+        self.stereo = stereo
+        self.audio_channels = 2 if stereo else 1
+        self.num_stems = num_stems
+
+        transformer_kwargs = dict(
+            dim=dim,
+            heads=heads,
+            dim_head=dim_head,
+            attn_dropout=attn_dropout,
+            ff_dropout=ff_dropout,
+            flash_attn=flash_attn
+        )
+
+        time_rotary_embed = RotaryEmbedding(dim=dim_head)
+        freq_rotary_embed = RotaryEmbedding(dim=dim_head)
+
+        self.layers = ModuleList([])
+        for _ in range(depth):
+            self.layers.append(nn.ModuleList([
+                Transformer(depth=time_transformer_depth, rotary_embed=time_rotary_embed,
+                            norm_output=False, **transformer_kwargs),
+                Transformer(depth=freq_transformer_depth, rotary_embed=freq_rotary_embed,
+                            norm_output=False, **transformer_kwargs)
+            ]))
+
+        self.final_norm = RMSNorm(dim)
+
+        self.stft_window_fn = partial(torch.hann_window, stft_win_length)
+        self.stft_kwargs = dict(
+            n_fft=stft_n_fft,
+            hop_length=stft_hop_length,
+            win_length=stft_win_length,
+            normalized=stft_normalized
+        )
+
+        freqs = torch.stft(torch.randn(1, 4096), **self.stft_kwargs, return_complex=True).shape[1]
+        assert sum(freqs_per_bands) == freqs, (sum(freqs_per_bands), freqs)
+
+        dim_inputs = tuple(2 * f * self.audio_channels for f in freqs_per_bands)
+        self.band_split = BandSplit(dim=dim, dim_inputs=dim_inputs)
+        self.mask_estimators = nn.ModuleList([
+            MaskEstimator(dim=dim, dim_inputs=dim_inputs, depth=mask_estimator_depth)
+            for _ in range(num_stems)
+        ])
+
+    def forward(self, raw_audio, length=None):
+        device = raw_audio.device
+        if raw_audio.ndim == 2:
+            raw_audio = rearrange(raw_audio, 'b t -> b 1 t')
+
+        batch, channels, raw_audio_length = raw_audio.shape
+        assert channels == self.audio_channels
+
+        stft_window = self.stft_window_fn(device=device)
+        packed, packed_shape = pack([raw_audio], '* t')
+        stft_repr = torch.stft(packed, **self.stft_kwargs, window=stft_window, return_complex=True)
+        stft_repr = torch.view_as_real(stft_repr)
+        stft_repr, = unpack(stft_repr, packed_shape, '* f t c')
+
+        # 频率在前、声道在后，与 checkpoint 的 band_split 输入顺序一致
+        stft_repr = rearrange(stft_repr, 'b s f t c -> b (f s) t c')
+
+        x = rearrange(stft_repr, 'b f t c -> b t (f c)')
+        x = self.band_split(x)
+
+        for time_transformer, freq_transformer in self.layers:
+            x = rearrange(x, 'b t f d -> b f t d')
+            x, ps = pack([x], '* t d')
+            x = time_transformer(x)
+            x, = unpack(x, ps, '* t d')
+            x = rearrange(x, 'b f t d -> b t f d')
+            x, ps = pack([x], '* f d')
+            x = freq_transformer(x)
+            x, = unpack(x, ps, '* f d')
+
+        masks = torch.stack([fn(self.final_norm(x)) for fn in self.mask_estimators], dim=1)
+        masks = rearrange(masks, 'b n t (f c) -> b n f t c', c=2)
+
+        stft_repr = rearrange(stft_repr, 'b f t c -> b 1 f t c')
+        stft_complex = torch.view_as_complex(stft_repr)
+        masks_complex = torch.view_as_complex(masks)
+        stft_complex = stft_complex * masks_complex.type(stft_complex.dtype)
+
+        stft_out = rearrange(stft_complex, 'b n (f s) t -> (b n s) f t', s=self.audio_channels)
+        recon_audio = torch.istft(
+            stft_out,
+            **self.stft_kwargs,
+            window=stft_window,
+            return_complex=False,
+            length=length if length is not None else raw_audio_length
+        )
+        recon_audio = rearrange(recon_audio, '(b n s) t -> b n s t',
+                                b=batch, s=self.audio_channels, n=self.num_stems)
+
+        if self.num_stems == 1:
+            recon_audio = rearrange(recon_audio, 'b 1 s t -> b s t')
+
+        return recon_audio
