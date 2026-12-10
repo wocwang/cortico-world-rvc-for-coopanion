@@ -5,6 +5,9 @@ import { describe, expect, it } from 'vitest';
 
 const WORKER = fileURLToPath(new URL('../src/python/worker.py', import.meta.url));
 const PYTHON = spawnSync('python', ['--version'], { stdio: 'ignore' }).status === 0 ? 'python' : '';
+const NUMPY = PYTHON
+  ? spawnSync(PYTHON, ['-c', 'import numpy'], { stdio: 'ignore' }).status === 0
+  : false;
 
 /** 在子进程里 import worker.py，只调用模块级的纯函数（不初始化 torch / 模型）。 */
 function runWorkerHelpers(): Record<string, unknown> {
@@ -53,6 +56,35 @@ function runWorkerHelpers(): Record<string, unknown> {
   return JSON.parse(result.stdout) as Record<string, unknown>;
 }
 
+/** 伴奏检测需要用 numpy 造已知电平的轨道；单独跑，没装 numpy 时只跳过这一组。 */
+function runAccompanimentHelpers(): Record<string, unknown> {
+  const script = [
+    'import importlib.util, json, numpy as np',
+    `spec = importlib.util.spec_from_file_location("rvc_worker", r"${WORKER}")`,
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    'out = {',
+    '  "stemSilentDb": round(mod._stem_rms_db(np.zeros((2, 4410), dtype=np.float32)), 1),',
+    '  "stemHalfDb": round(mod._stem_rms_db(np.full(4410, 0.5, dtype=np.float32)), 1),',
+    '  "noAccSilent": mod._no_accompaniment(-240.0, -18.0),',
+    '  "noAccFloor": mod._no_accompaniment(-61.0, -18.0),',
+    '  "noAccRelative": mod._no_accompaniment(-65.0, -18.0),',
+    '  "noAccBoundary": mod._no_accompaniment(-58.0, -18.0),',
+    '  "noAccJustAbove": mod._no_accompaniment(-57.9, -18.0),',
+    '  "withBgmSkipped": mod._effective_with_bgm(True, True),',
+    '  "withBgmKept": mod._effective_with_bgm(True, False),',
+    '  "withBgmClean": mod._effective_with_bgm(False, False),',
+    '}',
+    'print(json.dumps(out))',
+  ].join('\n');
+  const result = spawnSync(PYTHON, ['-c', script], {
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+  });
+  if (result.status !== 0) throw new Error(result.stderr || `python exited ${result.status}`);
+  return JSON.parse(result.stdout) as Record<string, unknown>;
+}
+
 describe('worker 请求级参数', () => {
   it.skipIf(!PYTHON)('请求值覆盖环境变量，请求没带才回落到 env', () => {
     const out = runWorkerHelpers();
@@ -70,6 +102,23 @@ describe('worker 请求级参数', () => {
     expect(out.highGuardOverride).toBe(false);
     expect(out.rescueOverride).toBe(true);
     expect(out.octaveOverride).toBe(true);
+  });
+
+  it.skipIf(!NUMPY)('伴奏检测：RMS 阈值与无伴奏时跳过混音', () => {
+    const out = runAccompanimentHelpers();
+    // RMS：数字静音按 -240 dB，0.5 满幅半量程是 -6 dB。
+    expect(out.stemSilentDb).toBe(-240);
+    expect(out.stemHalfDb).toBe(-6);
+    // 绝对下限 -60 dBFS、相对差 -40 dB（含边界）都判定无伴奏。
+    expect(out.noAccSilent).toBe(true);
+    expect(out.noAccFloor).toBe(true);
+    expect(out.noAccRelative).toBe(true);
+    expect(out.noAccBoundary).toBe(true);
+    expect(out.noAccJustAbove).toBe(false);
+    // 无伴奏时请求 cover 也只输出人声；请求 clean 本来就输出人声。
+    expect(out.withBgmSkipped).toBe(false);
+    expect(out.withBgmKept).toBe(true);
+    expect(out.withBgmClean).toBe(false);
   });
 
   it.skipIf(!PYTHON)('f0 跟踪器名归一化，非法值交回调用方回落', () => {
@@ -123,6 +172,39 @@ function runWorkerProbe(snippet: string): Record<string, unknown> {
   if (result.status !== 0) throw new Error(result.stderr || `python exited ${result.status}`);
   return JSON.parse(result.stdout) as Record<string, unknown>;
 }
+
+describe('worker ffmpeg 缺失提示', () => {
+  it.skipIf(!PYTHON)('WinError 2 的解码失败明确指向 ffmpeg 与一键安装', () => {
+    const out = runWorkerProbe(String.raw`
+err = FileNotFoundError(2, "系统找不到指定的文件。", "ffmpeg")
+print(json.dumps({
+    "msg": mod._decode_error_message(err),
+    "other": mod._decode_error_message(ValueError("坏文件")),
+}))
+`);
+    expect(out.msg).toContain('ffmpeg');
+    expect(out.msg).toContain('一键安装');
+    expect(out.other).not.toContain('一键安装');
+  });
+
+  it.skipIf(!PYTHON)('高音补救缺 ffmpeg 时给出可见原因，不再静默跳过', () => {
+    const out = runWorkerProbe(String.raw`
+import shutil
+real = shutil.which
+shutil.which = lambda name: None
+try:
+    mod._shift_pitch_formant([0.0] * 100, 44100, 3)
+    message = "no-error"
+except Exception as error:
+    message = str(error)
+finally:
+    shutil.which = real
+print(json.dumps({"msg": message}))
+`);
+    expect(out.msg).toContain('ffmpeg');
+    expect(out.msg).toContain('一键安装');
+  });
+});
 
 describe('worker 分离模型清理', () => {
   it.skipIf(!PYTHON)('只清目标模型，清掉后能按路径重建，缓存命中不重复构建', () => {

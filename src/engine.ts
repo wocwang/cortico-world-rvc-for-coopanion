@@ -21,8 +21,15 @@ import { dirname, join } from 'node:path';
 import type { Logger } from 'cortico/core/types.ts';
 import { chunkToggles, resolveChunkMode, type RvcChunkMode } from './config.ts';
 
+/** 翻唱链路里失败发生在哪一段；worker 在失败结果里回传，世界层据此写失败记录。 */
+export type RvcErrorStage = 'separate' | 'convert' | 'mix';
+
 export class RvcError extends Error {
-  constructor(readonly kind: 'param' | 'decode' | 'infer' | 'unavailable', message: string) {
+  constructor(
+    readonly kind: 'param' | 'decode' | 'infer' | 'unavailable',
+    message: string,
+    readonly stage?: RvcErrorStage,
+  ) {
     super(message);
     this.name = 'RvcError';
   }
@@ -45,6 +52,8 @@ export interface EngineOptions {
   voice?: string;
   /** base 运行时目录，只为把它的 `runtime` 放进 PATH（CUDA / ffmpeg 依赖）。 */
   runtimeDir?: string;
+  /** RVC 自己装的 ffmpeg 目录；放进 worker PATH，整首歌解码就能找到 ffmpeg/ffprobe。 */
+  ffmpegDir?: string;
   /** 单次转换上限；超时杀 worker 并报推理失败。 */
   timeoutMs?: number;
   /** 启动到就绪（含预热）的上限。 */
@@ -172,6 +181,8 @@ export interface CoverRequest extends RequestToggles {
   sessionDir?: string;
   /** 是否带 BGM；false 时只写清唱（单声道 WAV）。默认 true。 */
   withBgm?: boolean;
+  /** 分离后检测伴奏：伴奏几乎静音时把 withBgm 降级为只输出人声，并回传能量指标。 */
+  detectAccompaniment?: boolean;
   /** 分离档位：high 用 Mel-Band RoFormer，缺权重/显存不足时 worker 回退 fast。 */
   sepModel?: 'fast' | 'high';
   /** 高质量权重路径（sepModel=high 时用）。 */
@@ -369,8 +380,14 @@ export interface ConvertDone {
   rmsRatio?: number;
   /** 翻唱/重混：成品时长（秒）。 */
   durationSec?: number;
-  /** 这次成品是否带 BGM。 */
+  /** 这次成品是否带 BGM（检测到无伴奏时会降级为 false）。 */
   withBgm?: boolean;
+  /** 伴奏检测：输入是否没有伴奏（分离后伴奏几乎静音）。 */
+  noAccompaniment?: boolean;
+  /** 伴奏检测：分离后伴奏轨的整条 RMS 电平（dBFS）。 */
+  instRmsDb?: number;
+  /** 伴奏检测：分离后人声轨的整条 RMS 电平（dBFS）。 */
+  vocalRmsDb?: number;
   /** 实际使用的变调（自动定调打开时是选出来的半音数）。 */
   pitch?: number;
   /** 自动定调结果；没开或没成功时为 undefined / applied=false。 */
@@ -647,6 +664,7 @@ export class RvcEngine {
       pitch: req.pitch, indexRate: req.indexRate, protect: req.protect,
       format: req.format, vocalGain: req.vocalGain ?? 0,
       sessionDir: req.sessionDir ?? '', withBgm: req.withBgm === false ? 0 : 1,
+      detectAccompaniment: req.detectAccompaniment === true ? 1 : 0,
       sepModel: req.sepModel ?? 'fast', melbandModel: req.melbandModel ?? '',
       splitLead: req.splitLead === true ? 1 : 0, backGain: req.backGain ?? 0.4,
       karaokeModel: req.karaokeModel ?? '',
@@ -879,6 +897,8 @@ export class RvcEngine {
 
   private searchPath(): string {
     const dirs = [dirname(this.opts.pythonPath)];
+    // 与播放器/状态行一致：自装 ffmpeg 优先，再共享运行时，最后宿主 PATH。
+    if (this.opts.ffmpegDir) dirs.push(this.opts.ffmpegDir);
     if (this.opts.runtimeDir) dirs.push(join(this.opts.runtimeDir, 'runtime'));
     return [...dirs, process.env.PATH ?? ''].join(';');
   }
@@ -941,6 +961,9 @@ export class RvcEngine {
           rmsRatio: typeof msg.rmsRatio === 'number' ? msg.rmsRatio : undefined,
           durationSec: typeof msg.durationSec === 'number' ? msg.durationSec : undefined,
           withBgm: typeof msg.withBgm === 'boolean' ? msg.withBgm : undefined,
+          noAccompaniment: msg.noAccompaniment === true,
+          instRmsDb: typeof msg.instRmsDb === 'number' ? msg.instRmsDb : undefined,
+          vocalRmsDb: typeof msg.vocalRmsDb === 'number' ? msg.vocalRmsDb : undefined,
           pitch: typeof msg.pitch === 'number' ? msg.pitch : undefined,
           autoKey: msg.autoKey && typeof msg.autoKey === 'object' ? msg.autoKey as AutoKeyInfo : undefined,
           hoarse: msg.hoarse && typeof msg.hoarse === 'object' ? msg.hoarse as HoarseMeasureDone : undefined,
@@ -971,7 +994,13 @@ export class RvcEngine {
         });
       } else {
         const kind = msg.kind === 'decode' ? 'decode' : msg.kind === 'param' ? 'param' : 'infer';
-        pending.reject(new RvcError(kind, typeof msg.error === 'string' && msg.error ? msg.error : 'RVC 推理失败'));
+        const stage = msg.stage === 'separate' || msg.stage === 'convert' || msg.stage === 'mix'
+          ? msg.stage : undefined;
+        pending.reject(new RvcError(
+          kind,
+          typeof msg.error === 'string' && msg.error ? msg.error : 'RVC 推理失败',
+          stage,
+        ));
       }
       return;
     }

@@ -36,6 +36,7 @@ stdout 只放协议行（原 fd 被 dup 出来单独写，其余输出统统改�
    "stages":{"separate":6800,"dereverb":0,"convert":7200,"mix":40},"peakScale":0.87,
    "inputPeak":0.91,"rmsRatio":1.23,"durationSec":213.4}
   {"type":"result","id":1,"ok":false,"kind":"decode|infer|param","error":"..."}
+  {"type":"result","id":3,"ok":false,"kind":"infer","stage":"separate|convert|mix","error":"..."}  # cover 失败带阶段
   {"type":"fatal","error":"..."}
 """
 
@@ -304,6 +305,32 @@ def _last_line(text, limit: int = 300) -> str:
     return (lines[-1] if lines else str(text or "推理失败"))[:limit]
 
 
+FFMPEG_HINT = "在「服务」页点「一键安装」自动装好，或安装完整版 ffmpeg（含 ffprobe / ffplay）并加入 PATH"
+
+
+def _looks_like_missing_ffmpeg(text) -> bool:
+    """解码失败是不是「找不到 ffmpeg / ffprobe」——Windows 的 WinError 2 最典型。"""
+    raw = str(text or "")
+    low = raw.lower()
+    if "winerror 2" in low or "filenotfounderror" in low:
+        return True
+    if "系统找不到指定的文件" in raw:
+        return True
+    if ("ffmpeg" in low or "ffprobe" in low) and (
+        "not found" in low or "no such file" in low or "找不到" in raw or "没有" in raw
+    ):
+        return True
+    return False
+
+
+def _decode_error_message(error) -> str:
+    """worker 解码失败的统一文案：ffmpeg 缺失时明确指出，并给出可操作的办法。"""
+    text = str(error)
+    if _looks_like_missing_ffmpeg(text):
+        return "解码失败：%s（解码需要 ffmpeg，但当前找不到或无法执行它；%s）" % (text, FFMPEG_HINT)
+    return "解码失败：%s" % text
+
+
 def _env_switch(name: str, default: str = "1") -> bool:
     return (os.environ.get(name) or default).strip().lower() not in ("0", "off", "false", "no")
 
@@ -465,6 +492,43 @@ def _frame_rms_db(audio, sample_rate: int, win: int):
     blocks = x[: frames * win].reshape(frames, win)
     rms = np.sqrt(np.mean(blocks ** 2, axis=1) + 1e-12)
     return 20.0 * np.log10(rms + 1e-12), frames
+
+
+# 伴奏检测：分离后的伴奏轨 RMS 比人声轨低 40 dB 以上，或绝对电平低于 -60 dBFS，
+# 判定输入本身没有伴奏。分离残留通常在 -35 dB 以下，留 5 dB 余量；绝对下限用来兜住
+# 「整轨数字静音 / 近静音」这类相对差没有意义的情况（两轨都在 -240 dB 附近）。
+ACCOMPANIMENT_REL_DB = -40.0
+ACCOMPANIMENT_FLOOR_DB = -60.0
+
+
+def _stem_rms_db(stem):
+    """整条分轨的 RMS 电平（dBFS）；空轨按 -240 dB。
+
+    30 分钟的立体声有上亿个样本，按 100 万样本分块累加平方和，
+    避免一次性转 float64 再算 mean 时多占一份整轨内存。
+    """
+    import numpy as np
+
+    x = np.asarray(stem, dtype=np.float32).reshape(-1)
+    if x.size == 0:
+        return -240.0
+    total = 0.0
+    block = 1 << 20
+    for start in range(0, x.size, block):
+        piece = x[start:start + block].astype(np.float64)
+        total += float(np.dot(piece, piece))
+    rms = float(np.sqrt(total / x.size))
+    return 20.0 * float(np.log10(rms + 1e-12))
+
+
+def _no_accompaniment(inst_db: float, vocal_db: float) -> bool:
+    """伴奏轨低于人声 40 dB，或自身低于 -60 dBFS，就当作没有伴奏可混。"""
+    return bool(inst_db <= ACCOMPANIMENT_FLOOR_DB or inst_db - vocal_db <= ACCOMPANIMENT_REL_DB)
+
+
+def _effective_with_bgm(with_bgm: bool, no_accompaniment: bool) -> bool:
+    """没有伴奏时即使请求带 BGM 也只输出人声，避免混出一条近似静音的伴奏。"""
+    return bool(with_bgm) and not bool(no_accompaniment)
 
 
 def _rescue_lead(lead, back, vocals, sample_rate: int = 44100):
@@ -1111,8 +1175,8 @@ def _shift_pitch_formant(samples, sample_rate, semitones: float, label: str = "�
 
     exe = shutil.which("ffmpeg")
     if not exe:
-        print("[rvc] %s跳过：PATH 里没有 ffmpeg" % label, file=sys.stderr)
-        return None
+        # 不再静默跳过：抛给调用方，让 stats.note 与日志都能看到原因。
+        raise RuntimeError("%s需要 ffmpeg，但当前找不到；%s" % (label, FFMPEG_HINT))
     rate = float(2.0 ** (float(semitones) / 12.0))
     wave = np.asarray(samples, dtype=np.float32)
     if wave.ndim > 1:
@@ -2302,7 +2366,7 @@ def main() -> int:
         try:
             src_mono = load_audio(source, 16000)  # 先单独解码一次，解码失败按 400 报，不算推理失败
         except Exception as error:
-            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "解码失败：%s" % error})
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": _decode_error_message(error)})
             return
         began = time.time()
         silence_gate_on = _req_switch(req, "silenceGate", "RVC_SILENCE_GATE", "1")
@@ -2367,7 +2431,7 @@ def main() -> int:
         try:
             mix = load_song(source)
         except Exception as error:
-            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "解码失败：%s" % error})
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": _decode_error_message(error)})
             return
         began = time.time()
         try:
@@ -2398,16 +2462,16 @@ def main() -> int:
         target = (req.get("voice") or "").strip() or default_voice
         fmt = (req.get("format") or "wav").lower()
         if fmt not in ("wav", "mp3"):
-            emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "error": "未知的输出格式：%s" % fmt})
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "stage": "separate", "error": "未知的输出格式：%s" % fmt})
             return
         try:
             load_voice(target)
         except Exception as error:
-            emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "error": str(error)})
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "stage": "convert", "error": str(error)})
             return
         source = req.get("input") or ""
         if not source or not os.path.isfile(source):
-            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "读不到输入音频：%s" % source})
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "stage": "separate", "error": "读不到输入音频：%s" % source})
             return
         note = ""
         tier = (req.get("sepModel") or "fast").strip().lower()
@@ -2424,12 +2488,12 @@ def main() -> int:
             try:
                 sep = get_separator()
             except LookupError as error:
-                emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "error": str(error)})
+                emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "stage": "separate", "error": str(error)})
                 return
         try:
             mix = load_song(source)
         except Exception as error:
-            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "解码失败：%s" % error})
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "stage": "separate", "error": _decode_error_message(error)})
             return
 
         began = time.time()
@@ -2449,10 +2513,10 @@ def main() -> int:
                     vocals, instrumental = sep.separate(mix)
                     used_high = False
                 except Exception:
-                    emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": "分离失败：%s" % traceback.format_exc()[-1500:]})
+                    emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "stage": "separate", "error": "分离失败：%s" % traceback.format_exc()[-1500:]})
                     return
             else:
-                emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": "分离失败：%s" % traceback.format_exc()[-1500:]})
+                emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "stage": "separate", "error": "分离失败：%s" % traceback.format_exc()[-1500:]})
                 return
         separate_ms = int((time.time() - began) * 1000)
         if used_high:
@@ -2463,6 +2527,19 @@ def main() -> int:
             _flush_cuda()
 
         full_vocals = vocals
+        # 伴奏检测：分离已经做过，这里只多算两条轨的 RMS，不额外分离。
+        # 桌宠 rvc_convert 的 cover 模式会打开；面板 / rvc_sing 不传，行为保持不变。
+        detect_accompaniment = bool(req.get("detectAccompaniment", 0))
+        no_accompaniment = False
+        inst_rms_db = None
+        vocal_rms_db = None
+        if detect_accompaniment:
+            inst_rms_db = _stem_rms_db(instrumental)
+            vocal_rms_db = _stem_rms_db(full_vocals)
+            no_accompaniment = _no_accompaniment(inst_rms_db, vocal_rms_db)
+            print("[rvc] 伴奏检测：伴奏 RMS %.1f dBFS / 人声 %.1f dBFS / 差 %.1f dB → %s"
+                  % (inst_rms_db, vocal_rms_db, inst_rms_db - vocal_rms_db,
+                     "无伴奏" if no_accompaniment else "有伴奏"), file=sys.stderr)
         lead = vocals
         back = None
         split_lead = bool(req.get("splitLead", SPLIT_LEAD_DEFAULT))
@@ -2572,7 +2649,7 @@ def main() -> int:
                 os.makedirs(os.path.dirname(os.path.abspath(back_path)), exist_ok=True)
                 sf.write(back_path, back.T, 44100, subtype="FLOAT")
         except Exception:
-            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": "写出人声失败：%s" % traceback.format_exc()[-800:]})
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "stage": "convert", "error": "写出人声失败：%s" % traceback.format_exc()[-800:]})
             return
 
         # 本次请求的开关与跟踪器：自动定调与真正转换必须用同一个 f0 跟踪器。
@@ -2657,7 +2734,7 @@ def main() -> int:
                 rescue_enabled=high_rescue_on,
             )
         except Exception:
-            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": traceback.format_exc()[-1500:]})
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "stage": "convert", "error": traceback.format_exc()[-1500:]})
             return
         finally:
             if not stem_dir:
@@ -2666,7 +2743,7 @@ def main() -> int:
                 except OSError:
                     pass
         if not result or result[0] is None or result[1] is None:
-            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": _last_line(result[0] if result else "没有可转换的音频")})
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "stage": "convert", "error": _last_line(result[0] if result else "没有可转换的音频")})
             return
         rescue_stats = result[2] if len(result) > 2 else _rescue_stats(enabled=high_rescue_on)
         forced_frames = int(result[3]) if len(result) > 3 else 0
@@ -2706,7 +2783,7 @@ def main() -> int:
             rms_conv = rms_conv_raw
             ratio = 1.0 if rms_vocal < 1e-5 or rms_conv < 1e-5 else min(4.0, max(0.25, rms_vocal / rms_conv))
             gain = ratio * (10 ** (float(req.get("vocalGain") or 0) / 20.0))
-            with_bgm = bool(req.get("withBgm", True))
+            with_bgm = _effective_with_bgm(bool(req.get("withBgm", True)), no_accompaniment)
             back_mix = None
             if split_lead and back is not None:
                 back_mix = np.asarray(back, dtype=np.float32)
@@ -2737,7 +2814,7 @@ def main() -> int:
                 clean_path = req.get("output") or ""
                 write_audio(clean_path, clean.T, 44100, fmt)
         except Exception:
-            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": "混音失败：%s" % traceback.format_exc()[-800:]})
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "stage": "mix", "error": "混音失败：%s" % traceback.format_exc()[-800:]})
             return
         emit({
             "type": "result",
@@ -2752,6 +2829,9 @@ def main() -> int:
             "modelSampleRate": int(conv_sr),
             "rmsRatio": round(ratio, 4),
             "withBgm": with_bgm,
+            "noAccompaniment": no_accompaniment,
+            "instRmsDb": round(inst_rms_db, 1) if inst_rms_db is not None else None,
+            "vocalRmsDb": round(vocal_rms_db, 1) if vocal_rms_db is not None else None,
             "pitch": pitch,
             "autoKey": auto_key_info,
             "durationSec": round(n / 44100.0, 3),
