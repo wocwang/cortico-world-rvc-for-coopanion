@@ -8,23 +8,23 @@
  * 工具 `rvc_sing` 给桌宠 / 对话页点歌：从翻唱库按歌名或随机挑一首，写进本机声卡后回执；
  * 默认清唱，只有用户明确要翻唱 / 带伴奏才用翻唱版。
  */
-import { appendFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { basename, dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Language } from 'cortico/core/language.ts';
 import type { Logger, ToolDef, ToolOutcome, World, WorldHost, WorldLamp, WorldWebUiDecl } from 'cortico/core/types.ts';
-import { clampVolume, configGroups, convertDefaults as configConvertDefaults, DEFAULT_PORT, idleDelayMs, RVC_DEFAULTS, RVC_ID, worldLabel, type ConvertDefaults, type RvcConfigSection, type RvcTier } from './config.ts';
-import { MELBAND_FILES, UVR_MODEL_FILE } from './catalog.ts';
-import { RvcEngine, RvcError, type ConvertDone, type EngineState } from './engine.ts';
+import { clampVolume, chunkToggles, configGroups, convertDefaults as configConvertDefaults, DEFAULT_PORT, effectiveChunkMode, idleDelayMs, resolveChunkMode, RVC_DEFAULTS, RVC_ID, worldLabel, type ConvertDefaults, type RvcChunkMode, type RvcConfigSection, type RvcF0Method, type RvcTier } from './config.ts';
+import { DERVERB_FILES, KARAOKE_FILES, MELBAND_FILES, UVR_MODEL_FILE, type PinnedFile } from './catalog.ts';
+import { RvcEngine, RvcError, parseRequestToggles, type AutoKeyInfo, type ConvertDone, type EngineState } from './engine.ts';
 import { FileSetJob, hasFile, RvcInstaller } from './install.ts';
 import { readConvertJob, startConvertServer, type ConvertDeps, type ConvertJob, type ConvertServerHandle } from './server.ts';
 import { RvcVenv } from './venv.ts';
 import { RuntimeInstall, installedTiers } from './runtime.ts';
 import { importVoiceFile, importVoicePair, installVoiceFiles, listVoices, voiceBaseName, deleteVoice as removeVoiceFile } from './voices.ts';
 import { createSession, defaultSegments, dirBytes, gcSessions, listSessions, readSession, removeSession, sessionDir, sessionsRoot, writeSession, type RefineSession } from './session.ts';
-import { analyzePitch, parseF0Csv } from './pitch.ts';
+import { activeFrameMask, analyzePitch, measurablePitchRatio, parseF0Csv } from './pitch.ts';
 import {
   cutSegment, ensureSegments, mergeSegments, muteSegment, mutedRanges, readPeaks, redoSegment,
   rerunRange, rerunSession, revertSegment, type RangeOptions,
@@ -36,9 +36,10 @@ import {
 } from './library.ts';
 import { FfplayPlayer, type SongPlayer } from './player.ts';
 import { findSongs, pickSong } from './sing.ts';
-import { defaultBiliClient, isBvid, isBlockingWarning, pickCandidates, songTitleFromBili, type BiliClient, type BiliPick, type SearchHit } from './bili.ts';
+import { defaultBiliClient, isBvid, isBlockingWarning, pickCandidates, searchBiliWithFallback, songTitleFromBili, type BiliClient, type BiliPick, type SearchHit } from './bili.ts';
 import { RVC_TOOL_DECLS } from './tools.ts';
-import { clock } from './wav.ts';
+import { HOARSE_DEFAULT, readHoarseTable } from './hoarse.ts';
+import { clock, readWavMono, sliceWav } from './wav.ts';
 
 const WORKER_SCRIPT = fileURLToPath(new URL('./python/worker.py', import.meta.url));
 /** 告诉模型「怎么点歌」的环境提示词模板。 */
@@ -60,6 +61,10 @@ export interface RvcWorldOptions {
 
 /** 面板/接口上次成功用过的推理参数；配置文件在数据目录里，删掉就回到配置默认值。 */
 const CONVERT_DEFAULTS_FILE = 'convert-defaults.json';
+/** 翻唱页「输出保护 / 高音修复」四个开关上次的选择；属于每次请求的意图，不混进「上次成功值」。 */
+const COVER_TOGGLES_FILE = 'cover-toggles.json';
+/** 「试听这段」单次最多回 60 秒，避免把整首 WAV 塞进面板 RPC。 */
+const PREVIEW_MAX_SEC = 60;
 
 function storedConvertDefaults(dataDir: string): ConvertDefaults | null {
   try {
@@ -70,6 +75,48 @@ function storedConvertDefaults(dataDir: string): ConvertDefaults | null {
     return configConvertDefaults({ pitch: Number(raw.pitch), indexRate, protect });
   } catch {
     return null;
+  }
+}
+
+/** 音高控件的自动/手动模式；不是布尔值，单独解析。 */
+export type CoverPitchMode = 'auto' | 'manual';
+
+/** 翻唱页的请求级选择；只保存用户在面板上的选择，不代表上次翻唱实际用了什么。 */
+export interface CoverToggles {
+  breathGuard: boolean;
+  highGuard: boolean;
+  highRescue: boolean;
+  f0OctaveFix: boolean;
+  splitLead: boolean;
+  dereverb: boolean;
+  pitchMode: CoverPitchMode;
+  keepSource: boolean;
+  saveToLibrary: boolean;
+}
+
+const COVER_BOOLEAN_KEYS = [
+  'breathGuard', 'highGuard', 'highRescue', 'f0OctaveFix',
+  'splitLead', 'dereverb', 'keepSource', 'saveToLibrary',
+] as const;
+
+/** 布尔项只收布尔值；音高模式只收 auto/manual。缺失、坏文件或非法值都当作没存过，由调用方回落配置值。 */
+export function parseCoverToggles(raw: unknown): Partial<CoverToggles> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Partial<CoverToggles> = {};
+  for (const key of COVER_BOOLEAN_KEYS) {
+    const value = (raw as Record<string, unknown>)[key];
+    if (typeof value === 'boolean') out[key] = value;
+  }
+  const pitchMode = (raw as Record<string, unknown>).pitchMode;
+  if (pitchMode === 'auto' || pitchMode === 'manual') out.pitchMode = pitchMode;
+  return out;
+}
+
+function storedCoverToggles(dataDir: string): Partial<CoverToggles> {
+  try {
+    return parseCoverToggles(JSON.parse(readFileSync(join(dataDir, COVER_TOGGLES_FILE), 'utf8')));
+  } catch {
+    return {};
   }
 }
 
@@ -184,6 +231,10 @@ export class RvcWorld implements World {
   private uvrDir = '';
   /** 高质量分离权重（Mel-Band RoFormer）下载任务；默认档不需要它。 */
   private melbandJob: FileSetJob | null = null;
+  /** 拆主唱权重（BS-RoFormer karaoke）下载任务；开关关闭时不需要它。 */
+  private karaokeJob: FileSetJob | null = null;
+  /** 去混响权重（BS-RoFormer dereverb）下载任务；开关关闭时不需要它。 */
+  private dereverbJob: FileSetJob | null = null;
   private pythonPath = '';
   private runtimeDir = '';
   /** 共享运行时（gpt-sovits 的运行时包）——没有就自己下一份，三个插件共用。 */
@@ -202,6 +253,23 @@ export class RvcWorld implements World {
     /** 实际用的分离档；`separatorNote` 是回退默认档的原因。 */
     separator?: 'mel_band' | 'mdx';
     separatorNote?: string;
+    /** 分离后人声的活跃占比（体检提示，不拦截）。 */
+    activeRatio?: number;
+    /** 这次是否实际拆了主唱，以及 back 回混比例 / 能量比 / rescue 时长。 */
+    splitLead?: boolean;
+    backGain?: number;
+    leadBackRatioDb?: number;
+    leadRescueSec?: number;
+    splitNote?: string;
+    /** 这次是否实际做了去混响，以及强度 / 耗时 / 跳过原因。 */
+    dereverb?: boolean;
+    dereverbStrength?: number;
+    dereverbMs?: number;
+    dereverbNote?: string;
+    /** 实际使用的变调（自动定调打开时是选出来的半音数）。 */
+    pitch?: number;
+    /** 自动定调结果：选了什么调、移了几个半音、伴奏怎么跟、依据的沙哑度。 */
+    autoKey?: AutoKeyInfo;
     /** 勾了「完成后保存到翻唱库」并成功时的结果。 */
     library?: { id: string; title: string; kind: LibraryKind; file: string; duplicate: boolean };
     /** 勾了入库但失败的原因。 */
@@ -210,7 +278,7 @@ export class RvcWorld implements World {
   /** 最近一次「重新混音」的结果，面板渲染用。 */
   private lastMix: { at: number; ms: number; bytes: number; savedPath: string | null; format: string; peakScale?: number } | null = null;
   /** 最近一次「重跑选段」的结果，面板渲染用。 */
-  private lastRange: { at: number; ms: number; bytes: number; savedPath: string | null; format: string; start: number; end: number; pitch: number } | null = null;
+  private lastRange: { at: number; ms: number; bytes: number; savedPath: string | null; format: string; start: number; end: number; pitch: number; forcedFrames?: number } | null = null;
   /** 最近一次「母带」的结果，面板渲染用。 */
   private lastMaster: {
     at: number; ms: number; bytes: number; savedPath: string | null; format: string;
@@ -248,6 +316,8 @@ export class RvcWorld implements World {
   private volume = 100;
   /** 上次成功用过的推理参数；内存缓存，首次需要时从数据目录读。 */
   private rememberedDefaults: ConvertDefaults | null = null;
+  /** 翻唱页四个开关上次的选择；内存缓存，首次需要时从数据目录读。 */
+  private rememberedCoverToggles: Partial<CoverToggles> | null = null;
   /** 宿主事件：播完 / 开始播放时告诉模型，不靠猜。 */
   private host: WorldHost | null = null;
 
@@ -379,6 +449,8 @@ export class RvcWorld implements World {
     this.runtime = new RuntimeInstall({ root: paths.runtimesRoot, tier: this.wantedTier(), log: this.log ?? undefined });
     this.installer = new RvcInstaller(paths.assetsDir, paths.voicesDir, paths.uvrDir);
     this.melbandJob = new FileSetJob(paths.uvrDir, MELBAND_FILES);
+    this.karaokeJob = new FileSetJob(paths.uvrDir, KARAOKE_FILES);
+    this.dereverbJob = new FileSetJob(paths.uvrDir, DERVERB_FILES);
     this.venv = new RvcVenv({
       pythonPath: paths.pythonPath,
       basePython: paths.runtimeDir ? join(paths.runtimeDir, 'runtime', 'python.exe') : '',
@@ -398,10 +470,31 @@ export class RvcWorld implements World {
       breathGuard: this.opts.cfg.breathGuard !== false,
       highGuard: this.opts.cfg.highGuard !== false,
       highRescue: this.opts.cfg.highRescue !== false,
+      silenceChunk: chunkToggles(effectiveChunkMode(this.opts.cfg)).silenceChunk,
+      f0OctaveFix: this.opts.cfg.f0OctaveFix === true,
       f0Method: this.opts.cfg.f0Method,
-      octaveAlign: this.opts.cfg.octaveAlign,
       log: this.log ?? undefined,
     });
+  }
+
+  /**
+   * 每次下发请求时现读配置里这七个开关。启动时的 engine 选项只作为请求没带时的兜底，
+   * 这样设置页改完、下一次转换/翻唱就生效，不必重启引擎。
+   */
+  private requestToggles(): {
+    silenceGate: boolean; breathGuard: boolean; highGuard: boolean; highRescue: boolean;
+    silenceChunk: boolean; f0OctaveFix: boolean; f0Method: RvcF0Method;
+  } {
+    const cfg = this.opts.cfg;
+    return {
+      silenceGate: cfg.silenceGate !== false,
+      breathGuard: cfg.breathGuard !== false,
+      highGuard: cfg.highGuard !== false,
+      highRescue: cfg.highRescue !== false,
+      silenceChunk: chunkToggles(effectiveChunkMode(cfg)).silenceChunk,
+      f0OctaveFix: cfg.f0OctaveFix === true,
+      f0Method: cfg.f0Method === 'sw2' ? 'sw2' : 'rmvpe',
+    };
   }
 
   async stop(): Promise<void> {
@@ -635,6 +728,44 @@ export class RvcWorld implements World {
     }
   }
 
+  /**
+   * 翻唱页请求级选择的实际初值：上次在面板上拨过的选择优先，没存过才用配置里的当前值。
+   * 这样老用户首次升级时显示与 0.5.16 一致，之后刷新能记住自己的选择。
+   */
+  private coverToggles(): CoverToggles {
+    if (!this.rememberedCoverToggles) {
+      this.rememberedCoverToggles = storedCoverToggles(this.opts.dataDir);
+    }
+    const saved = this.rememberedCoverToggles;
+    const cfg = this.opts.cfg;
+    return {
+      breathGuard: saved.breathGuard ?? (cfg.breathGuard !== false),
+      highGuard: saved.highGuard ?? (cfg.highGuard !== false),
+      highRescue: saved.highRescue ?? (cfg.highRescue === true),
+      f0OctaveFix: saved.f0OctaveFix ?? (cfg.f0OctaveFix === true),
+      splitLead: saved.splitLead ?? (cfg.splitLead === true),
+      dereverb: saved.dereverb ?? (cfg.dereverb === true),
+      pitchMode: saved.pitchMode ?? (cfg.autoKey === true ? 'auto' : 'manual'),
+      keepSource: saved.keepSource ?? (cfg.keepSource !== false),
+      saveToLibrary: saved.saveToLibrary ?? (cfg.saveToLibrary !== false),
+    };
+  }
+
+  /** 面板拨动这些选择时立刻落盘；只写这份单独的文件，不碰 convert-defaults.json。 */
+  private rememberCoverToggles(raw: unknown): { ok: true } & CoverToggles {
+    const patch = parseCoverToggles(raw);
+    if (!Object.keys(patch).length) throw new RvcError('param', '没有可保存的开关值');
+    const merged = { ...this.coverToggles(), ...patch };
+    this.rememberedCoverToggles = merged;
+    try {
+      mkdirSync(this.opts.dataDir, { recursive: true });
+      writeFileSync(join(this.opts.dataDir, COVER_TOGGLES_FILE), `${JSON.stringify(merged)}\n`, 'utf8');
+    } catch (err) {
+      this.log?.warn('翻唱页开关没能写入数据目录', { err: err instanceof Error ? err.message : String(err) });
+    }
+    return { ok: true, ...merged };
+  }
+
   /** 一次转换：临时文件进、临时文件出；`save=1` 时另存到 `<dataDir>/out`。
    *  `separator=uvr5` 时先分离人声再变声，回的是变声后的人声（伴奏不混）。 */
   private async convert(job: ConvertJob): Promise<{ audio: Buffer; savedPath?: string }> {
@@ -671,6 +802,7 @@ export class RvcWorld implements World {
           protect: job.protect,
           format: job.format,
           chunk: job.chunk,
+          ...this.requestToggles(),
         });
       } else {
         done = await engine.convert({
@@ -682,6 +814,7 @@ export class RvcWorld implements World {
           protect: job.protect,
           format: job.format,
           chunk: job.chunk,
+          ...this.requestToggles(),
         });
       }
       const audio = readFileSync(output);
@@ -733,9 +866,15 @@ export class RvcWorld implements World {
       throw new RvcError('param', '人声分离模型未安装；请先在服务页点「一键安装」（约 64 MB）');
     }
     const fields: Record<string, string> = {};
-    for (const key of ['voice', 'pitch', 'indexRate', 'protect', 'format', 'chunk']) {
+    for (const key of ['voice', 'pitch', 'indexRate', 'protect', 'format', 'chunk', 'chunkMode']) {
       const value = raw[key];
       if (value !== undefined && value !== null && value !== '') fields[key] = String(value);
+    }
+    // 本次翻唱的三个开关：只认 boolean；缺省或类型不对时回落到设置页的全局默认。
+    const overrides: { splitLead?: boolean; dereverb?: boolean; autoKey?: boolean } = {};
+    for (const key of ['splitLead', 'dereverb', 'autoKey'] as const) {
+      const value = raw[key];
+      if (typeof value === 'boolean') overrides[key] = value;
     }
     let job: ConvertJob;
     try {
@@ -746,6 +885,7 @@ export class RvcWorld implements World {
     } catch (err) {
       throw new RvcError('param', err instanceof Error ? err.message : String(err));
     }
+    const chunkMode = job.chunkMode ?? resolveChunkMode(undefined, job.chunk, this.opts.cfg.silenceChunk);
     const vocalGain = Number(raw.vocalGain ?? 0);
     if (!Number.isFinite(vocalGain) || vocalGain < -12 || vocalGain > 12) {
       throw new RvcError('param', '人声增益必须在 -12..12 分贝');
@@ -787,6 +927,45 @@ export class RvcWorld implements World {
       }
       const sepModel = wantHigh && highReady ? 'high' : 'fast';
       if (wantHigh && !highReady && !sepNote) sepNote = '高质量分离权重还没下载，这次用默认档。';
+      const wantSplit = overrides.splitLead ?? (this.opts.cfg.splitLead === true);
+      const karaokeFile = KARAOKE_FILES[0]!;
+      let karaokeReady = hasFile(this.uvrDir, karaokeFile);
+      let splitNote = '';
+      // 拆主唱默认关；只有开关打开才下载/加载，关闭时这条链路完全不碰。
+      if (wantSplit && !karaokeReady && this.karaokeJob) {
+        await this.karaokeJob.install();
+        karaokeReady = hasFile(this.uvrDir, karaokeFile);
+        if (!karaokeReady) splitNote = this.karaokeJob.status().detail || 'download failed';
+      }
+      if (wantSplit && !karaokeReady && !splitNote) splitNote = '拆主唱权重还没下载，这次用整轨人声。';
+      const splitLead = wantSplit && karaokeReady;
+      const mixOverrides = resolveCoverMix(raw);
+      const backGain = mixOverrides.backGain;
+      const wantDereverb = overrides.dereverb ?? (this.opts.cfg.dereverb === true);
+      const dereverbFile = DERVERB_FILES[0]!;
+      let dereverbReady = hasFile(this.uvrDir, dereverbFile);
+      let dereverbNote = '';
+      // 去混响默认关；只有开关打开才下载/加载，关闭时这条链路完全不碰。
+      if (wantDereverb && !dereverbReady && this.dereverbJob) {
+        await this.dereverbJob.install();
+        dereverbReady = hasFile(this.uvrDir, dereverbFile);
+        if (!dereverbReady) dereverbNote = this.dereverbJob.status().detail || 'download failed';
+      }
+      if (wantDereverb && !dereverbReady && !dereverbNote) dereverbNote = '去混响权重还没下载，这次跳过。';
+      const dereverb = wantDereverb && dereverbReady;
+      const dereverbStrength = mixOverrides.dereverbStrength;
+      const coverVoice = job.voice || engine.state().model || '';
+      // 自动定调：本次请求给了值就用请求值，否则实时读当前配置。
+      const wantAutoKey = overrides.autoKey ?? (this.opts.cfg.autoKey === true);
+      // 自动定调只在打开时读表；关闭时连表都不读，pitch 完全沿用面板值。
+      const hoarse = wantAutoKey
+        ? readHoarseTable(this.opts.dataDir, coverVoice, this.voicesDir)
+        : null;
+      if (hoarse) {
+        this.log?.info('自动定调使用沙哑度表', {
+          voice: coverVoice, source: hoarse.source, samples: hoarse.samples?.length ?? 0,
+        });
+      }
       const done = await engine.cover({
         input,
         output,
@@ -796,11 +975,23 @@ export class RvcWorld implements World {
         protect: job.protect,
         format: outFormat,
         vocalGain,
-        chunk: job.chunk,
+        chunkMode,
         sessionDir: session?.dir,
         withBgm,
         sepModel,
         melbandModel: highReady ? join(this.uvrDir, melbandFile.path) : '',
+        splitLead,
+        backGain,
+        karaokeModel: karaokeReady ? join(this.uvrDir, karaokeFile.path) : '',
+        dereverb,
+        dereverbStrength,
+        dereverbModel: dereverbReady ? join(this.uvrDir, dereverbFile.path) : '',
+        autoKey: wantAutoKey,
+        hoarseTable: wantAutoKey ? (hoarse?.table ?? [...HOARSE_DEFAULT]) : undefined,
+        hoarseTableSource: hoarse?.source ?? (wantAutoKey ? 'default' : ''),
+        ...this.requestToggles(),
+        // 面板「高级参数」里的输出保护 / 高音修复按请求覆盖；没带才回落到配置。
+        ...parseRequestToggles(raw),
       });
       const audio = readFileSync(output);
       this.rememberConvertDefaults(job);
@@ -824,13 +1015,13 @@ export class RvcWorld implements World {
             this.log?.warn('写原声副本失败，本次会话不保存原声', { id: session.id });
           }
         }
+        const sessionPitch = done.autoKey?.applied ? done.autoKey.key : job.pitch;
         const record: RefineSession = {
           version: 1,
           id: session.id,
           createdAt: now,
           updatedAt: now,
-          engine: { kind: 'rvc', voice: job.voice || engine.state().model || '', modelSampleRate: done.modelSampleRate ?? done.sampleRate ?? 0 },
-          source: {
+          engine: { kind: 'rvc', voice: job.voice || engine.state().model || '', modelSampleRate: done.modelSampleRate ?? done.sampleRate ?? 0 },          source: {
             durationSec: done.durationSec ?? 0,
             inputPeak: done.inputPeak ?? 0,
             // 原声副本保留原文件字节，格式按上传文件的扩展名记。
@@ -838,16 +1029,23 @@ export class RvcWorld implements World {
             ...(fileName ? { name: fileName } : {}),
             ...(sourceFile ? { file: sourceFile, bytes: job.file.length } : {}),
           },
-          stems: { vocals: 'stems/vocals.wav', inst: 'stems/inst.wav' },
+          stems: {
+            vocals: 'stems/vocals.wav',
+            inst: 'stems/inst.wav',
+            ...(done.splitLead ? { back: 'stems/back.wav' } : {}),
+          },
           converted: {
             path: 'vocals/conv.wav',
             sampleRate: 44100,
             channels: 1,
-            defaults: { pitch: job.pitch, indexRate: job.indexRate, protect: job.protect, chunk: job.chunk },
+            defaults: { pitch: sessionPitch, indexRate: job.indexRate, protect: job.protect, chunkMode },
           },
+          ...(done.autoKey?.applied
+            ? { autoKey: { key: done.autoKey.key, backingShift: done.autoKey.backingShift } }
+            : {}),
           // 默认 20 秒网格：与 worker 切片对齐，段落边界落在既有交叉淡化接缝上。
           segments: defaultSegments(done.durationSec ?? 0, {
-            pitch: job.pitch, indexRate: job.indexRate, protect: job.protect,
+            pitch: sessionPitch, indexRate: job.indexRate, protect: job.protect,
           }),
           mix: {
             vocalGainDb: vocalGain,
@@ -858,6 +1056,8 @@ export class RvcWorld implements World {
             fadeOutSec: 0,
             peakScale: done.peakScale ?? 1,
             withBgm,
+            ...(done.splitLead ? { backGain: done.backGain ?? backGain } : {}),
+            ...(done.dereverb ? { dereverbStrength: done.dereverbStrength ?? dereverbStrength } : {}),
           },
           outputs: [{ format: outFormat, path: rel, at: now, kind: withBgm ? 'cover' : 'clean' }],
         };
@@ -902,13 +1102,30 @@ export class RvcWorld implements World {
         stages: done.stages, peakScale: done.peakScale,
         sessionId: session?.id,
         separator: done.separator ?? 'mdx',
-        separatorNote: done.separatorNote ?? sepNote,
+        // 拆主唱回退也并进现有的 separatorNote，复用设置页已有的降级提示。
+        separatorNote: [done.separatorNote ?? sepNote, done.splitNote ?? splitNote]
+          .filter(Boolean).join('；') || undefined,
+        activeRatio: done.activeRatio,
+        splitLead: done.splitLead ?? splitLead,
+        backGain: done.splitLead ? (done.backGain ?? backGain) : undefined,
+        leadBackRatioDb: done.leadBackRatioDb,
+        leadRescueSec: done.leadRescueSec,
+        splitNote: done.splitNote ?? splitNote,
+        dereverb: done.dereverb ?? false,
+        dereverbStrength: done.dereverb ? (done.dereverbStrength ?? dereverbStrength) : undefined,
+        dereverbMs: done.dereverbMs,
+        dereverbNote: done.dereverbNote ?? dereverbNote,
+        pitch: done.pitch,
+        ...(done.autoKey ? { autoKey: done.autoKey } : {}),
         ...(library ? { library } : {}),
         ...(libraryError ? { libraryError } : {}),
       };
       return {
         $binary: { mime: outFormat === 'mp3' ? 'audio/mpeg' : 'audio/wav', base64: audio.toString('base64') },
         savedPath,
+        ...(done.activeRatio === undefined ? {} : { activeRatio: done.activeRatio }),
+        ...(done.pitch === undefined ? {} : { pitch: done.pitch }),
+        ...(done.autoKey ? { autoKey: done.autoKey } : {}),
         ...(library ? { library } : {}),
         ...(libraryError ? { libraryError } : {}),
       };
@@ -929,13 +1146,12 @@ export class RvcWorld implements World {
     const query = typeof args[0] === 'string' ? args[0].trim() : '';
     if (!query) throw new RvcError('param', '先填歌名');
     if (!this.biliReady()) throw new RvcError('param', '人声分离模型还没装，先去「服务」页点「一键安装」。');
-    let hits: SearchHit[];
     try {
-      hits = await this.bili.search(query, 20);
+      // 直接 BV/链接会跳过搜索；否则按「标题全串 → 歌名 + 歌手 → 歌名」分级降级。
+      return await searchBiliWithFallback(this.bili, query, { perTier: 30, candidateLimit: 20 });
     } catch (err) {
       throw new RvcError('param', `B 站搜索失败：${err instanceof Error ? err.message : String(err)}`);
     }
-    return pickCandidates(hits, query, 20);
   }
 
   /** 自动一键翻唱的前提：分离模型在位（引擎可以在后面等）。 */
@@ -1025,14 +1241,19 @@ export class RvcWorld implements World {
     }
 
     const format = raw.format === 'mp3' ? 'mp3' : 'wav';
+    const f0Curve = raw.f0Edit === true ? this.editF0Curve(id, dir) : undefined;
     let result;
     try {
       result = await rerunSession(this.opts.dataDir, engine, id, {
         pitch: raw.pitch === undefined ? undefined : Number(raw.pitch),
         indexRate: raw.indexRate === undefined ? undefined : Number(raw.indexRate),
         protect: raw.protect === undefined ? undefined : Number(raw.protect),
+        chunkMode: typeof raw.chunkMode === 'string' ? raw.chunkMode as RvcChunkMode : undefined,
         chunk: raw.chunk === undefined ? undefined : raw.chunk === true || raw.chunk === 'true',
         voice: typeof raw.voice === 'string' ? raw.voice : undefined,
+        ...(f0Curve ? { f0Curve } : {}),
+        ...this.requestToggles(),
+        ...parseRequestToggles(raw),
       });
     } catch (err) {
       if (err instanceof RvcError) throw err;
@@ -1041,6 +1262,7 @@ export class RvcWorld implements World {
     this.activeSession = id;
     const withBgm = raw.withBgm === undefined ? result.session.mix.withBgm !== false : raw.withBgm !== false;
     const outFormat = format;
+    const mixOverride = resolveRemixMix(raw, result.session);
     const { audio, done, path } = await this.mixSession(id, result.session, {
       format,
       vocalGainDb: clampNumber(raw.vocalGainDb, -24, 24, result.session.mix.vocalGainDb),
@@ -1048,6 +1270,7 @@ export class RvcWorld implements World {
       fadeInSec: clampNumber(raw.fadeInSec, 0, 30, result.session.mix.fadeInSec),
       fadeOutSec: clampNumber(raw.fadeOutSec, 0, 30, result.session.mix.fadeOutSec),
       withBgm,
+      ...mixOverride,
     }, true);
     this.lastCover = {
       at: Date.now(), ms: result.done.ms + done.ms, bytes: audio.length, savedPath: path,
@@ -1055,6 +1278,9 @@ export class RvcWorld implements World {
       stages: { convert: result.done.ms, mix: done.ms },
       peakScale: done.peakScale,
       sessionId: id,
+      ...(result.session.stems.back
+        ? { splitLead: true, backGain: result.session.mix.backGain }
+        : {}),
     };
     this.log?.info('RVC 原地重新翻唱完成', {
       id, pitch: result.session.converted.defaults.pitch, ms: result.done.ms, format: outFormat,
@@ -1078,6 +1304,9 @@ export class RvcWorld implements World {
     const fadeInSec = clampNumber(raw.fadeInSec, 0, 30, 0);
     const fadeOutSec = clampNumber(raw.fadeOutSec, 0, 30, 0);
     const withBgm = raw.withBgm === undefined ? session.mix.withBgm !== false : raw.withBgm !== false;
+    // 请求里带了这两个值就覆盖会话里的冻结值，否则沿用会话值；
+    // 和声比例会真正改变这次混音，去混响强度只更新记录（去混响在 vocals.wav 之前，重混不重跑）。
+    const mixOverride = resolveRemixMix(raw, session);
 
     if (!engine.ready()) {
       await this.ensureReady();
@@ -1085,7 +1314,7 @@ export class RvcWorld implements World {
     }
 
     const { audio, done, path } = await this.mixSession(id, session, {
-      format, vocalGainDb, instGainDb, fadeInSec, fadeOutSec, withBgm,
+      format, vocalGainDb, instGainDb, fadeInSec, fadeOutSec, withBgm, ...mixOverride,
     }, true);
     this.lastMix = {
       at: Date.now(), ms: done.ms, bytes: audio.length, savedPath: path,
@@ -1105,6 +1334,8 @@ export class RvcWorld implements World {
     opts: {
       format: 'wav' | 'mp3'; vocalGainDb: number; instGainDb: number;
       fadeInSec: number; fadeOutSec: number; withBgm: boolean;
+      /** 本次重新混音请求里带的覆盖值；没带就沿用会话里冻结的值。 */
+      backGain?: number; dereverbStrength?: number;
     },
     record: boolean,
   ): Promise<{ audio: Buffer; done: ConvertDone; path: string }> {
@@ -1113,6 +1344,9 @@ export class RvcWorld implements World {
     if (!dir || !engine) throw new RvcError('unavailable', '会话或引擎不可用');
     const vocals = join(dir, session.converted.path);
     const inst = join(dir, session.stems.inst);
+    const backFile = session.stems.back ? join(dir, session.stems.back) : '';
+    const back = backFile && existsSync(backFile) ? backFile : '';
+    if (backFile && !back) throw new Error(`和声分轨丢失：${backFile}`);
     if (!existsSync(vocals)) {
       throw new RvcError('param', '会话缺少人声文件，请重新翻唱一次');
     }
@@ -1135,18 +1369,22 @@ export class RvcWorld implements World {
       output = join(dir, 'out', opts.withBgm ? `preview.${format}` : `preview-clean.${format}`);
     }
     this.cancelIdle();
+    // 请求里带了和声比例就用请求值；否则沿用会话里首次翻唱冻结的值。
+    const backGain = opts.backGain ?? session.mix.backGain ?? 0.4;
     const done = opts.withBgm ? await engine.remix({
       vocals, inst, output, format,
       vocalGain: opts.vocalGainDb, instGain: opts.instGainDb,
       fadeIn: opts.fadeInSec, fadeOut: opts.fadeOutSec,
       rmsRatio: session.mix.rmsRatio,
       mutedRanges: mutedRanges(session.segments),
+      back, backGain,
     }) : await engine.vocalOnly({
       vocals, output, format,
       vocalGain: opts.vocalGainDb,
       fadeIn: opts.fadeInSec, fadeOut: opts.fadeOutSec,
       rmsRatio: session.mix.rmsRatio,
       mutedRanges: mutedRanges(session.segments),
+      back, backGain,
     });
     const audio = readFileSync(output);
     if (record && rel) {
@@ -1155,6 +1393,8 @@ export class RvcWorld implements World {
         vocalGainDb: opts.vocalGainDb, instGainDb: opts.instGainDb,
         fadeInSec: opts.fadeInSec, fadeOutSec: opts.fadeOutSec,
         peakScale: done.peakScale ?? 1, withBgm: opts.withBgm,
+        ...(opts.backGain !== undefined && session.stems.back ? { backGain: opts.backGain } : {}),
+        ...(opts.dereverbStrength !== undefined ? { dereverbStrength: opts.dereverbStrength } : {}),
       };
       session.updatedAt = new Date().toISOString();
       session.outputs.push({
@@ -1186,7 +1426,20 @@ export class RvcWorld implements World {
       pitch: raw.pitch === undefined ? undefined : Number(raw.pitch),
       indexRate: raw.indexRate === undefined ? undefined : Number(raw.indexRate),
       protect: raw.protect === undefined ? undefined : Number(raw.protect),
+      ...this.requestToggles(),
+      ...parseRequestToggles(raw),
     };
+    // f0Edit：带编辑曲线重跑（编辑优先，检测器只补未编辑的帧）；
+    // f0Method='none'：沿用现有曲线、完全跳过 f0 检测，因此必须真有曲线。
+    const noRetrack = raw.f0Method === 'none';
+    if (noRetrack || raw.f0Edit === true) {
+      const dir = sessionDir(this.opts.dataDir, id);
+      const f0Curve = dir ? this.editF0Curve(id, dir) : undefined;
+      if (f0Curve) options.f0Curve = f0Curve;
+      else if (noRetrack) {
+        throw new RvcError('param', '当前没有可沿用的曲线，请先编辑或重新追踪音高');
+      }
+    }
     let result;
     try {
       result = await rerunRange(this.opts.dataDir, engine, id, options);
@@ -1212,11 +1465,12 @@ export class RvcWorld implements World {
     this.lastRange = {
       at: Date.now(), ms: result.done.ms + done.ms, bytes: audio.length, savedPath: path,
       format: outFormat, start: result.segment.start, end: result.segment.end, pitch: result.segment.params.pitch,
+      ...(typeof result.done.f0ForcedFrames === 'number' ? { forcedFrames: result.done.f0ForcedFrames } : {}),
     };
     return { $binary: { mime: outFormat === 'mp3' ? 'audio/mpeg' : 'audio/wav', base64: audio.toString('base64') } };
   }
 
-  /** 面板「试听这段」：按当前滑杆参数出一条临时成品，不写 outputs、不改会话。 */
+  /** 面板「试听这段」：按当前滑杆参数出一条临时成品，只回选区那一小段，不写 outputs、不改会话。 */
   private async previewSession(id: string, raw: Record<string, unknown>): Promise<unknown> {
     const dir = sessionDir(this.opts.dataDir, id);
     const session = dir ? readSession(this.opts.dataDir, id) : null;
@@ -1229,6 +1483,15 @@ export class RvcWorld implements World {
     }
     const format = raw.format === 'mp3' ? 'mp3' : 'wav';
     const withBgm = raw.withBgm === undefined ? session.mix.withBgm !== false : raw.withBgm !== false;
+    const duration = session.source.durationSec > 0 ? session.source.durationSec : PREVIEW_MAX_SEC;
+    const startSec = clampNumber(raw.startSec, 0, duration, 0);
+    const endSec = clampNumber(raw.endSec, startSec, duration, Math.min(duration, startSec + PREVIEW_MAX_SEC));
+    if (endSec - startSec < 0.05) {
+      throw new RvcError('param', '试听选区太短，请重新拖一段');
+    }
+    if (endSec - startSec > PREVIEW_MAX_SEC) {
+      throw new RvcError('param', `试听选区最多 ${PREVIEW_MAX_SEC} 秒，请缩短后再试`);
+    }
     const { audio } = await this.mixSession(id, session, {
       format,
       vocalGainDb: clampNumber(raw.vocalGainDb, -24, 24, session.mix.vocalGainDb),
@@ -1236,11 +1499,15 @@ export class RvcWorld implements World {
       fadeInSec: clampNumber(raw.fadeInSec, 0, 30, session.mix.fadeInSec),
       fadeOutSec: clampNumber(raw.fadeOutSec, 0, 30, session.mix.fadeOutSec),
       withBgm,
+      ...(raw.backGain === undefined ? {} : { backGain: clampNumber(raw.backGain, 0, 1, session.mix.backGain ?? 0.4) }),
     }, false);
+    // 只回选区：整首混音仍按会话走（保证衔接/响度一致），但 IPC 里只带这一小段。
+    // mp3 不能直接切片，退回原格式请求（面板的试听固定用 wav）。
+    const clipped = format === 'wav' && endSec > startSec ? sliceWav(audio, startSec, endSec) : audio;
     return {
       $binary: {
         mime: format === 'wav' ? 'audio/wav' : 'audio/mpeg',
-        base64: audio.toString('base64'),
+        base64: clipped.toString('base64'),
       },
     };
   }
@@ -1329,14 +1596,11 @@ export class RvcWorld implements World {
     return { $binary: { mime: format === 'mp3' ? 'audio/mpeg' : 'audio/wav', base64: audio.toString('base64') } };
   }
 
-  /**
-   * 面板「音高体检」：复用 `out/f0.csv`（没有或比分轨旧才重跑 RMVPE），
-   * 返回叠加曲线与跑调区间。只读，不改 conv、不改 f0。
-   */
-  private async pitchFromPanel(id: string): Promise<Record<string, unknown>> {
-    const dir = sessionDir(this.opts.dataDir, id);
-    const session = dir ? readSession(this.opts.dataDir, id) : null;
-    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+  /** 会话的 `out/f0.csv`：没有或比分轨旧就重跑一次 RMVPE；只读、不改 conv。 */
+  private async ensureF0Csv(
+    dir: string,
+    session: RefineSession,
+  ): Promise<{ path: string; cached: boolean }> {
     const stem = join(dir, session.stems.vocals);
     if (!existsSync(stem)) throw new RvcError('param', '会话缺少人声分轨，请重新翻唱一次');
     const csv = join(dir, 'out', 'f0.csv');
@@ -1346,25 +1610,113 @@ export class RvcWorld implements World {
     } catch {
       cached = false;
     }
-    if (!cached) {
-      const engine = this.engine;
-      if (!engine) throw new RvcError('unavailable', 'RVC 引擎未启动');
-      if (!engine.ready()) {
-        await this.ensureReady();
-        if (!engine.ready()) throw new RvcError('unavailable', engine.state().detail ?? 'RVC 引擎未就绪');
-      }
-      try {
-        await engine.f0({ input: stem, output: csv });
-      } catch (err) {
-        if (err instanceof RvcError) throw err;
-        throw new RvcError('infer', err instanceof Error ? err.message : String(err));
-      }
+    if (cached) return { path: csv, cached };
+    const engine = this.engine;
+    if (!engine) throw new RvcError('unavailable', 'RVC 引擎未启动');
+    if (!engine.ready()) {
+      await this.ensureReady();
+      if (!engine.ready()) throw new RvcError('unavailable', engine.state().detail ?? 'RVC 引擎未就绪');
     }
-    const analysis = analyzePitch(parseF0Csv(readFileSync(csv, 'utf8')), 100);
+    try {
+      await engine.f0({ input: stem, output: csv });
+    } catch (err) {
+      if (err instanceof RvcError) throw err;
+      throw new RvcError('infer', err instanceof Error ? err.message : String(err));
+    }
+    return { path: csv, cached: false };
+  }
+
+  /** 调音面板的编辑曲线（`out/f0-edit.csv`）；没有或为空返回 undefined。 */
+  private editF0Curve(_id: string, dir: string): number[] | undefined {
+    const path = join(dir, 'out', 'f0-edit.csv');
+    try {
+      if (!existsSync(path)) return undefined;
+      const frames = parseF0Csv(readFileSync(path, 'utf8'));
+      return frames.length ? frames.map((frame) => frame.f0) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 面板「音高编辑」：返回逐帧 f0；编辑过就返回编辑版，没有则返回原始分析。 */
+  private async editF0FromPanel(id: string): Promise<Record<string, unknown>> {
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    const { path } = await this.ensureF0Csv(dir, session);
+    const frames = parseF0Csv(readFileSync(path, 'utf8'));
+    const base = frames.map((frame) => frame.f0);
+    const edited = this.editF0Curve(id, dir);
+    const values = edited ?? base;
+    return {
+      frameRate: 100,
+      durationSec: Number((values.length / 100).toFixed(3)),
+      f0: values,
+      // 原始检测曲线（未编辑的 out/f0.csv）：面板「还原选中段」按帧写回它。
+      base,
+      edited: Boolean(edited),
+      savedPath: edited ? join(dir, 'out', 'f0-edit.csv') : '',
+    };
+  }
+
+  /** 面板自动保存的编辑曲线：写到 `out/f0-edit.csv`；`clear` 只删这份编辑文件。 */
+  private saveF0EditFromPanel(args: unknown[]): Record<string, unknown> {
+    const id = typeof args[0] === 'string' ? args[0] : '';
+    const raw = (args[1] && typeof args[1] === 'object' ? args[1] : {}) as Record<string, unknown>;
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    const target = join(dir, 'out', 'f0-edit.csv');
+    if (raw.clear === true) {
+      rmSync(target, { force: true });
+      this.log?.info('RVC 音高编辑已还原', { id });
+      return { savedPath: '', frames: 0, cleared: true };
+    }
+    const list = Array.isArray(raw.f0) ? raw.f0 : [];
+    if (!list.length) throw new RvcError('param', '没有可保存的 f0 曲线');
+    if (list.length > 100 * 60 * 60) throw new RvcError('param', 'f0 曲线太长');
+    mkdirSync(join(dir, 'out'), { recursive: true });
+    const tmp = `${target}.tmp.csv`;
+    const lines = ['time,f0'];
+    for (let index = 0; index < list.length; index += 1) {
+      const value = Number(list[index]);
+      lines.push(`${(index / 100).toFixed(3)},${(Number.isFinite(value) && value > 0 ? value : 0).toFixed(3)}`);
+    }
+    writeFileSync(tmp, `${lines.join('\n')}\n`, 'utf8');
+    renameSync(tmp, target);
+    this.log?.info('RVC 音高编辑已保存', { id, frames: list.length });
+    return { savedPath: target, frames: list.length };
+  }
+
+  /**
+   * 面板「音高体检」：复用 `out/f0.csv`（没有或比分轨旧才重跑 RMVPE），
+   * 返回叠加曲线与跑调区间。只读，不改 conv、不改 f0。
+   */
+  private async pitchFromPanel(id: string): Promise<Record<string, unknown>> {
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    const stem = join(dir, session.stems.vocals);
+    const { path: csv, cached } = await this.ensureF0Csv(dir, session);
+    const frames = parseF0Csv(readFileSync(csv, 'utf8'));
+    const analysis = analyzePitch(frames, 100);
+    // 可测音高比例复用同一份 f0.csv 和 stems/vocals.wav，不额外跑 RMVPE；
+    // 分轨缺失或格式不支持时静默跳过，不影响原有体检字段。
+    let measurableRatio: number | undefined;
+    try {
+      const wav = readWavMono(readFileSync(stem));
+      if (wav) {
+        const ratio = measurablePitchRatio(frames, activeFrameMask(wav.samples, wav.sampleRate), 100);
+        if (ratio !== null) measurableRatio = Number(ratio.toFixed(3));
+      }
+    } catch {
+      measurableRatio = undefined;
+    }
     this.log?.info('RVC 音高体检完成', {
       id, frames: analysis.frames, cached, regions: analysis.regionCount, inTune: analysis.inTuneRatio,
+      measurableRatio,
     });
-    return { ...analysis, cached, savedPath: csv };
+    return { ...analysis, ...(measurableRatio === undefined ? {} : { measurableRatio }), cached, savedPath: csv };
   }
 
   /**
@@ -1464,12 +1816,14 @@ export class RvcWorld implements World {
           pitch: raw.pitch === undefined ? undefined : Number(raw.pitch),
           indexRate: raw.indexRate === undefined ? undefined : Number(raw.indexRate),
           protect: raw.protect === undefined ? undefined : Number(raw.protect),
+          ...this.requestToggles(),
+          ...parseRequestToggles(raw),
         });
         session = result.session;
         segment = result.segment;
         modelMs = result.done.ms;
       } else {
-        const result = await revertSegment(this.opts.dataDir, engine, id, segmentId);
+        const result = await revertSegment(this.opts.dataDir, engine, id, segmentId, this.requestToggles());
         session = result.session;
         segment = result.segment;
       }
@@ -1725,28 +2079,36 @@ export class RvcWorld implements World {
     return this.openDir(root, '最近翻唱目录');
   }
 
-  /** 开始下载高质量分离权重（面板切到高质量时调用）；进度走 state.melband。 */
-  private downloadSeparator(): Record<string, unknown> {
-    void this.melbandJob?.install();
+  /** 可选分离权重任务：melband（默认）/ karaoke / dereverb。 */
+  private modelJob(id: string): { job: FileSetJob | null; files: readonly PinnedFile[]; label: string } {
+    if (id === 'karaoke') return { job: this.karaokeJob, files: KARAOKE_FILES, label: '拆主唱' };
+    if (id === 'dereverb') return { job: this.dereverbJob, files: DERVERB_FILES, label: '去混响' };
+    return { job: this.melbandJob, files: MELBAND_FILES, label: '高质量分离' };
+  }
+
+  /** 开始下载可选分离权重（面板点「下载」或切到对应档时调用）；进度走 state。<id>。 */
+  private downloadSeparator(id = 'melband'): Record<string, unknown> {
+    void this.modelJob(id).job?.install();
     return this.status();
   }
 
-  private cancelSeparator(): Record<string, unknown> {
-    this.melbandJob?.cancel();
+  private cancelSeparator(id = 'melband'): Record<string, unknown> {
+    this.modelJob(id).job?.cancel();
     return this.status();
   }
 
-  /** 卸载高质量分离权重（只删 Mel-Band，不动默认 Inst_HQ_3）。 */
-  private removeSeparator(): Record<string, unknown> {
-    if (this.melbandJob?.status().phase === 'working') {
-      throw new RvcError('param', '正在下载高质量分离权重，先点「取消」再卸载');
+  /** 卸载可选分离权重；只删这一档，不动默认 Inst_HQ_3。 */
+  private removeSeparator(id = 'melband'): Record<string, unknown> {
+    const { job, files, label } = this.modelJob(id);
+    if (job?.status().phase === 'working') {
+      throw new RvcError('param', `正在下载${label}权重，先点「取消」再卸载`);
     }
-    for (const file of MELBAND_FILES) {
+    for (const file of files) {
       for (const target of [join(this.uvrDir, file.path), join(this.uvrDir, `${file.path}.partial`)]) {
         if (existsSync(target)) rmSync(target, { force: true });
       }
     }
-    this.log?.info('卸载高质量分离权重', { dir: this.uvrDir });
+    this.log?.info('卸载分离权重', { id, dir: this.uvrDir });
     return this.status();
   }
 
@@ -2094,7 +2456,7 @@ export class RvcWorld implements World {
           protect: defaults.protect,
           vocalGain: 0,
           format: this.outputFormat(),
-          chunk: true,
+          chunkMode: effectiveChunkMode(this.opts.cfg),
           keepSource: this.keepSourceByDefault(),
           withBgm: bgm,
           // 配置里关掉「默认入库」时仍照常播放，只是不写翻唱库。
@@ -2241,10 +2603,13 @@ export class RvcWorld implements World {
     if (method === 'segmentMute' || method === 'segmentCut' || method === 'segmentMerge') {
       return this.segmentEdit(method, args);
     }
+    if (method === 'coverToggles') return this.rememberCoverToggles(args[0]);
     if (method === 'refineState') return this.refineState(String(args[0] ?? ''), args[1] === 'list');
     if (method === 'refinePeaks') return this.peaksFromPanel(String(args[0] ?? ''));
     if (method === 'exportF0') return this.f0FromPanel(String(args[0] ?? ''));
     if (method === 'refinePitch') return this.pitchFromPanel(String(args[0] ?? ''));
+    if (method === 'refineF0Edit') return this.editF0FromPanel(String(args[0] ?? ''));
+    if (method === 'saveF0Edit') return this.saveF0EditFromPanel(args);
     if (method === 'refineAudio') return this.audioFromPanel(args);
     if (method === 'outputMp3') return this.outputMp3FromPanel(args);
     if (method === 'refinePreview') {
@@ -2259,15 +2624,25 @@ export class RvcWorld implements World {
     if (method === 'librarySave') return this.librarySave(args);
     if (method === 'libraryState') return this.libraryState();
     if (method === 'libraryOpen') return this.libraryOpen();
-    if (method === 'downloadSeparator') return this.downloadSeparator();
-    if (method === 'cancelSeparator') return this.cancelSeparator();
-    if (method === 'removeSeparator') return this.removeSeparator();
+    if (method === 'downloadSeparator') return this.downloadSeparator(typeof args[0] === 'string' ? args[0] : 'melband');
+    if (method === 'cancelSeparator') return this.cancelSeparator(typeof args[0] === 'string' ? args[0] : 'melband');
+    if (method === 'removeSeparator') return this.removeSeparator(typeof args[0] === 'string' ? args[0] : 'melband');
     if (method === 'libraryFile') return this.libraryFile(String(args[0] ?? ''));
     if (method === 'libraryDelete') return this.libraryDelete(String(args[0] ?? ''));
     if (method === 'cleanupSessions') return this.cleanupSessions();
     if (method === 'storage') return { items: this.storage() };
     if (method === 'uninstall') return this.uninstall(String(args[0] ?? ''));
-    if (method === 'voices') return { voices: listVoices(this.voicesDir) };
+    if (method === 'voices') {
+      return {
+        voices: listVoices(this.voicesDir).map((voice) => ({
+          ...voice,
+          // 让音色页说明这张音色用的是实测沙哑度表还是内置兜底表。
+          hoarseSource: readHoarseTable(this.opts.dataDir, voice.name, this.voicesDir).source === 'cache'
+            ? 'measured'
+            : 'fallback',
+        })),
+      };
+    }
     if (method === 'import') {
       const fileName = typeof args[0] === 'string' ? args[0] : '';
       const base64 = typeof args[1] === 'string' ? args[1] : '';
@@ -2560,7 +2935,13 @@ export class RvcWorld implements World {
       uvr5: hasUvr5(this.uvrDir),
       uvr: this.installer?.uvr.status() ?? { phase: 'absent', done: 0, total: 0, detail: 'World 未启动' },
       melband: this.melbandJob?.status() ?? { phase: 'absent', done: 0, total: 0, detail: 'World 未启动' },
+      karaoke: this.karaokeJob?.status() ?? { phase: 'absent', done: 0, total: 0, detail: 'World 未启动' },
+      dereverb: this.dereverbJob?.status() ?? { phase: 'absent', done: 0, total: 0, detail: 'World 未启动' },
       highSeparator: this.opts.cfg.highSeparator === true,
+      splitLead: this.opts.cfg.splitLead === true,
+      dereverbEnabled: this.opts.cfg.dereverb === true,
+      dereverbStrength: 0.6,
+      backGain: 0.4,
       venv: this.venv?.state() ?? { phase: 'absent', detail: 'World 未启动' },
       install: this.installer?.state() ?? { phase: 'absent', done: 0, total: 0, detail: 'World 未启动' },
       voiceCount: voices.length,
@@ -2570,8 +2951,13 @@ export class RvcWorld implements World {
         singKind: this.singKind(),
         panelKind: this.panelKind(),
         outputFormat: this.outputFormat(),
-        saveToLibrary: this.saveToLibraryByDefault(),
-        keepSource: this.keepSourceByDefault(),
+        // 翻唱页「高级参数」与主表单复选的初始状态：上次拨过的选择优先，没存过才等于配置值。
+        autoKey: this.opts.cfg.autoKey === true,
+        f0Method: this.opts.cfg.f0Method === 'sw2' ? 'sw2' : 'rmvpe',
+        ...this.coverToggles(),
+        backGain: 0.4,
+        dereverbStrength: 0.6,
+        chunkMode: effectiveChunkMode(this.opts.cfg),
         ...this.convertDefaults(),
       },
       lastConvert: this.lastConvert,
@@ -2748,6 +3134,31 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
   const n = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, n));
+}
+
+/** 首次翻唱的请求值：请求带了就用请求值，没带回落面板/worker 的出厂值 0.4 / 0.6。 */
+export function resolveCoverMix(
+  raw: Record<string, unknown>,
+): { backGain: number; dereverbStrength: number } {
+  return {
+    backGain: clampNumber(raw.backGain, 0, 1, 0.4),
+    dereverbStrength: clampNumber(raw.dereverbStrength, 0, 1, 0.6),
+  };
+}
+
+/** 「重新混音」的和声/去混响请求值：只回带请求里显式给了的项，没给返回空。 */
+export function resolveRemixMix(
+  raw: Record<string, unknown>,
+  session: RefineSession,
+): { backGain?: number; dereverbStrength?: number } {
+  const out: { backGain?: number; dereverbStrength?: number } = {};
+  if (raw.backGain !== undefined) {
+    out.backGain = clampNumber(raw.backGain, 0, 1, session.mix.backGain ?? 0.4);
+  }
+  if (raw.dereverbStrength !== undefined) {
+    out.dereverbStrength = clampNumber(raw.dereverbStrength, 0, 1, session.mix.dereverbStrength ?? 0.6);
+  }
+  return out;
 }
 
 const silentLogger: Logger = {

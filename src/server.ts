@@ -9,7 +9,7 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Logger } from 'cortico/core/types.ts';
-import { PITCH_MAX, PITCH_MIN, PROTECT_MAX, RVC_DEFAULTS, type ConvertDefaults } from './config.ts';
+import { PITCH_MAX, PITCH_MIN, PROTECT_MAX, RVC_DEFAULTS, type ConvertDefaults, type RvcChunkMode } from './config.ts';
 
 /** 单次请求体上限：一条几分钟的音频足够，别让内存被占满。 */
 export const MAX_BODY_BYTES = 64 * 1024 * 1024;
@@ -32,6 +32,8 @@ export interface ConvertJob {
   save: boolean;
   /** 长音频是否切片；false 为整段一次进模型。 */
   chunk: boolean;
+  /** 面板/新调用给的显式三态；缺省时由 chunk 布尔量迁移。 */
+  chunkMode?: RvcChunkMode;
 }
 
 export interface ConvertOutcome {
@@ -160,6 +162,13 @@ export function readConvertJob(
   if (saveRaw !== '0' && saveRaw !== '1') throw new RvcHttpError(400, 'save 只能是 0 或 1');
   const chunkRaw = (fields.chunk ?? '1').trim() || '1';
   if (!['0', '1', 'true', 'false'].includes(chunkRaw.toLowerCase())) throw new RvcHttpError(400, 'chunk 只能是 0/1');
+  const chunkModeRaw = (fields.chunkMode ?? '').trim();
+  if (chunkModeRaw && chunkModeRaw !== 'full' && chunkModeRaw !== 'fixed' && chunkModeRaw !== 'silence') {
+    throw new RvcHttpError(400, 'chunkMode 只能是 full / fixed / silence');
+  }
+  const chunkMode = chunkModeRaw === 'full' || chunkModeRaw === 'fixed' || chunkModeRaw === 'silence'
+    ? chunkModeRaw as RvcChunkMode
+    : undefined;
   return {
     file: file.data,
     filename: file.filename || `input${ext}`,
@@ -170,7 +179,8 @@ export function readConvertJob(
     separator: separator === 'uvr5' ? 'uvr5' : 'off',
     format,
     save: saveRaw === '1',
-    chunk: chunkRaw !== '0' && chunkRaw.toLowerCase() !== 'false',
+    chunk: chunkMode ? chunkMode !== 'full' : chunkRaw !== '0' && chunkRaw.toLowerCase() !== 'false',
+    ...(chunkMode ? { chunkMode } : {}),
   };
 }
 

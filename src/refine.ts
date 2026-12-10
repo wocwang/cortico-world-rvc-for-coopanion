@@ -10,10 +10,12 @@
  */
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-import type { ConvertDone, PeaksDone, RangeConvertRequest, ReconvertRequest, RestoreRangeRequest } from './engine.ts';
+import { requestTogglePayload, type ConvertDone, type PeaksDone, type RangeConvertRequest, type ReconvertRequest, type RequestToggles, type RestoreRangeRequest } from './engine.ts';
+import { resolveChunkMode, type RvcChunkMode } from './config.ts';
 import {
   defaultSegments,
   readSession,
+  sessionChunkMode,
   sessionDir,
   writeSession,
   type RefineSegment,
@@ -113,13 +115,15 @@ export async function readPeaks(
   return { ...result, id };
 }
 
-export interface RangeOptions {
+export interface RangeOptions extends RequestToggles {
   startSec: number;
   endSec: number;
   /** 留空则沿用会话里的默认参数。 */
   pitch?: number;
   indexRate?: number;
   protect?: number;
+  /** 调音面板保存的整首 f0 曲线；给了就透传给推理。 */
+  f0Curve?: number[];
 }
 
 export interface RangeResult {
@@ -145,7 +149,7 @@ function clampParams(
   return {
     pitch: Math.round(clamp(numberOr(opts.pitch, defaults.pitch), -24, 24)),
     indexRate: clamp(numberOr(opts.indexRate, defaults.indexRate), 0, 1),
-    protect: clamp(numberOr(opts.protect, defaults.protect), 0, 0.5),
+    protect: clamp(numberOr(opts.protect, defaults.protect), 0, 1),
   };
 }
 
@@ -165,6 +169,8 @@ function convertSpan(
   endSec: number,
   params: SegmentParams,
   backupPath?: string,
+  f0Curve?: number[],
+  toggles: RequestToggles = {},
 ): Promise<ConvertDone> {
   return engine.convertRange({
     stem: join(dir, session.stems.vocals),
@@ -177,7 +183,9 @@ function convertSpan(
     voice: session.engine.voice,
     inputPeak: session.source.inputPeak,
     backupPath,
+    ...(f0Curve ? { f0Curve } : {}),
     ...params,
+    ...requestTogglePayload(toggles),
   });
 }
 
@@ -207,7 +215,7 @@ export async function rerunRange(
   // 这样在选段卡片里点「还原」就能退回重跑之前，而不是按默认参数再跑一遍。
   const backupRel = `segments/range-${Date.now().toString(36)}.bak.wav`;
   const done = await convertSpan(
-    engine, dir, session, clampedStart, clampedEnd, params, join(dir, backupRel),
+    engine, dir, session, clampedStart, clampedEnd, params, join(dir, backupRel), opts.f0Curve, opts,
   );
 
   const segment = appendSegment(session, clampedStart, clampedEnd, params);
@@ -223,12 +231,16 @@ export async function rerunRange(
  * 段落参数、静音状态、成品历史、母带记录都不动；只更新默认参数、音色与
  * 冻结的电平比例（新变声结果的 RMS 与旧的不同，不更新会让重混音量跳变）。
  */
-export interface RerunOptions {
+export interface RerunOptions extends RequestToggles {
   pitch?: number;
   indexRate?: number;
   protect?: number;
+  /** 长音频三态；旧调用给的布尔 `chunk` 也仍然接受。 */
+  chunkMode?: RvcChunkMode;
   chunk?: boolean;
   voice?: string;
+  /** 调音面板保存的整首 f0 曲线；给了就透传给推理。 */
+  f0Curve?: number[];
 }
 
 export async function rerunSession(
@@ -244,7 +256,9 @@ export async function rerunSession(
     }
   }
   const params = clampParams(session.converted.defaults, opts);
-  const chunk = opts.chunk === undefined ? session.converted.defaults.chunk : Boolean(opts.chunk);
+  const chunkMode = opts.chunkMode !== undefined || opts.chunk !== undefined
+    ? resolveChunkMode(opts.chunkMode, opts.chunk, undefined)
+    : sessionChunkMode(session.converted.defaults);
   const voice = (opts.voice ?? '').trim() || session.engine.voice;
   const done = await engine.reconvert({
     stem: join(dir, session.stems.vocals),
@@ -254,12 +268,14 @@ export async function rerunSession(
     pitch: params.pitch,
     indexRate: params.indexRate,
     protect: params.protect,
-    chunk,
+    chunkMode,
     expectedSec: session.source.durationSec,
+    ...(opts.f0Curve ? { f0Curve: opts.f0Curve } : {}),
+    ...requestTogglePayload(opts),
   });
 
   const at = new Date().toISOString();
-  session.converted.defaults = { ...params, chunk };
+  session.converted.defaults = { ...params, chunkMode };
   if (voice) session.engine.voice = voice;
   if (typeof done.modelSampleRate === 'number' && done.modelSampleRate > 0) {
     session.engine.modelSampleRate = done.modelSampleRate;
@@ -360,7 +376,7 @@ export function mergeSegmentWithNext(
   return merged;
 }
 
-export interface SegmentOptions {
+export interface SegmentOptions extends RequestToggles {
   pitch?: number;
   indexRate?: number;
   protect?: number;
@@ -386,7 +402,7 @@ export async function redoSegment(
   const params = clampParams(segment.params, opts);
   const backupRel = `segments/${segment.id}.bak.wav`;
   const done = await convertSpan(
-    engine, dir, session, segment.start, segment.end, params, join(dir, backupRel),
+    engine, dir, session, segment.start, segment.end, params, join(dir, backupRel), undefined, opts,
   );
   const at = new Date().toISOString();
   const updated: RefineSegment = {
@@ -434,6 +450,7 @@ export async function revertSegment(
   engine: EngineAdapter,
   id: string,
   segmentId: string,
+  opts: RequestToggles = {},
 ): Promise<SegmentActionResult & { restored: boolean }> {
   const { dir, session } = mustRead(dataDir, id);
   ensureSegments(session);
@@ -449,7 +466,7 @@ export async function revertSegment(
       end: Math.round(segment.end * session.converted.sampleRate),
     });
   } else {
-    await convertSpan(engine, dir, session, segment.start, segment.end, session.converted.defaults);
+    await convertSpan(engine, dir, session, segment.start, segment.end, session.converted.defaults, undefined, undefined, opts);
   }
   const at = new Date().toISOString();
   const updated: RefineSegment = {

@@ -5,8 +5,8 @@ import { runtimesRoot } from 'cortico/paths.ts';
 import type { Language } from 'cortico/core/language.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe } from 'cortico/world.ts';
 import {
-  F0_OPTIONS, FORMAT_OPTIONS, KIND_OPTIONS, OCTAVE_OPTIONS, RVC_DEFAULTS, RVC_ID, TIER_OPTIONS, VOICE_OPTIONS,
-  f0Options, formatOptions, kindOptions, octaveOptions, tierOptions, type RvcConfigSection,
+  F0_OPTIONS, FORMAT_OPTIONS, KIND_OPTIONS, RVC_DEFAULTS, RVC_ID, TIER_OPTIONS, VOICE_OPTIONS,
+  f0Options, formatOptions, kindOptions, tierOptions, type RvcConfigSection,
 } from './config.ts';
 import { RvcWorld } from './world.ts';
 import { RVC_TOOL_DECLS } from './tools.ts';
@@ -84,7 +84,6 @@ export const RVC: WorldDefinition<RvcConfigSection> = {
     if (kind === FORMAT_OPTIONS) return formatOptions(language);
     if (kind === VOICE_OPTIONS) return voiceOptions(language);
     if (kind === F0_OPTIONS) return f0Options(language);
-    if (kind === OCTAVE_OPTIONS) return octaveOptions(language);
     return [];
   },
   // ctx.cfg 是 `worlds.rvc` 的活引用：http 开关、参数改了现读即生效
