@@ -38,6 +38,25 @@ import {
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36';
 
+/** 一个分 P（`/x/web-interface/view` 的 `pages[]`）。 */
+export interface BiliPage {
+  cid: number;
+  /** 从 1 开始的分 P 序号。 */
+  page: number;
+  /** 分 P 标题。 */
+  part: string;
+  durationSec: number;
+  /** 这一 P 自己是否也超过 `OVERLONG_SEC`；由 `classifyOverlongHits` 补上。 */
+  overlong?: boolean;
+}
+
+/** `view` 接口里与选 P 有关的部分。 */
+export interface BiliVideoInfo {
+  title: string;
+  durationSec: number;
+  pages: BiliPage[];
+}
+
 export interface SearchHit {
   bvid: string;
   title: string;
@@ -61,6 +80,16 @@ export interface SearchHit {
   liveStatus?: number;
   /** 合集 / 多 P 的集数；>1 说明是合集分 P，不是单曲。 */
   episodeCount?: number;
+  /**
+   * 多 P 合集的分 P 列表。搜索接口不返回分 P 信息，只有时长超阈值的候选才会现查
+   * `view` 补齐；`pages.length > 1` 才是分 P 合集。
+   */
+  pages?: BiliPage[];
+  /** 分 P 数（`pages.length`）；仅 >1 时写入。 */
+  partCount?: number;
+  /** 已选定的分 P 序号（从 1 开始）与对应的 `cid`。 */
+  p?: number;
+  cid?: number;
   /** 面板搜索用：这条候选是第几级 query 搜出来的（1 起；0 表示直接 BV）。 */
   sourceTier?: number;
 }
@@ -76,17 +105,47 @@ export interface BiliSearchDiag {
   /** 过滤掉的条数与原因计数。 */
   filtered: number;
   filteredReasons: Record<string, number>;
+  /** 被判定为单 P 超长、直接跳过的条数（多 P 合集不计入）。 */
+  skippedOverlong?: number;
 }
 
 /** 这些警告的候选不允许桌宠自动开始；其余警告只提示模型结合对话判断。 */
-const BLOCKING_WARNINGS = new Set(['partial', 'bad-title', 'clickbait', 'short', 'missing-qualifier']);
+const BLOCKING_WARNINGS = new Set(['partial', 'bad-title', 'clickbait', 'short', 'missing-qualifier', 'overlong']);
 export function isBlockingWarning(warning: string): boolean {
   return BLOCKING_WARNINGS.has(warning);
 }
 
-/** 标题里出现就重罚的词：教程、伴奏、合集、直播回放…… */
-const BAD_TITLE =
-  /教程|教学|谱|翻弹|指弹|钢琴|吉他|架子鼓|纯音乐|伴奏|消音|卡拉ok|ktv|合集|串烧|一小时|10小时|循环|直播|录播|reaction|解说|舞蹈|手书|试听|片段|切片|音频预览/;
+/**
+ * 超过这个时长基本不是单曲，而是合集 / 循环 / 整张专辑。15 分钟比正常流行歌
+ * （实测 2.5–7 分钟）宽很多；实测合集与直播回放从 20 分钟起跳，15 分钟能覆盖
+ * 2 小时的「音频完整版」，代价是多乐章古典录音（16–18 分钟）也会被标成超长。
+ * 这类器乐本来就不适合做翻唱源，面板仍可手动选它。
+ */
+export const OVERLONG_SEC = 900;
+/** 合集 / 完整专辑类标题；只有时长也不短时才当超长信号，避免误伤普通「完整版」。 */
+const COLLECTION_TITLE = /合集|合辑|串烧|联唱|歌单|精选|完整版|全集|一小时|\d+\s*小时|整张专辑|全收录|循环/;
+
+/** 时长是硬指标；标题关键词只在本身已经偏长（≥10 分钟）时作为补充信号。 */
+export function isOverlong(hit: Pick<SearchHit, 'title' | 'durationSec' | 'partCount'>): boolean {
+  // 多 P 合集的总时长是各 P 之和；单 P 是否超长由选择分 P 时逐 P 检查。
+  if ((hit.partCount ?? 0) > 1) return false;
+  const duration = Number(hit.durationSec) || 0;
+  if (duration <= 0) return false;
+  if (duration > OVERLONG_SEC) return true;
+  return duration >= 600 && COLLECTION_TITLE.test(String(hit.title || ''));
+}
+
+/** 标题里出现就重罚的词：教程、伴奏、直播回放……（合集类词单独处理，多 P 合集要用到）。 */
+const BAD_TITLE_BASE =
+  /教程|教学|谱|翻弹|指弹|钢琴|吉他|架子鼓|纯音乐|伴奏|消音|卡拉ok|ktv|直播|录播|reaction|解说|舞蹈|手书|试听|片段|切片|音频预览/;
+/** 合集类词：单 P 超长时是坏信号，多 P 合集里反而是正常描述。 */
+const BAD_TITLE_COLLECTION = /合集|串烧|一小时|10小时|循环/;
+const BAD_TITLE = new RegExp(`${BAD_TITLE_BASE.source}|${BAD_TITLE_COLLECTION.source}`);
+
+/** 多 P 合集不因标题里的「合集 / 串烧 / 循环」被判成坏标题，但器乐 / 教程等仍然算。 */
+function badTitleRe(hit: Pick<SearchHit, 'title' | 'partCount'>): RegExp {
+  return (hit.partCount ?? 0) > 1 ? BAD_TITLE_BASE : BAD_TITLE;
+}
 const GOOD_TITLE = /官方|mv|原唱|原版|纯享|收藏级|高音质|无损|完整版|歌词|无损音质|hi-?res/i;
 /** 标题党：自称「这才是原版」的搬运，不能靠 GOOD_TITLE 加分压过真目标。 */
 const CLICKBAIT_TITLE = /这才是|不是原版|伪原版|盗版|搬运|补档|全网首发|震惊/;
@@ -104,6 +163,8 @@ export interface BiliPick {
   candidates: SearchHit[];
   /** 面板搜索的排障信息；老调用方不传也不影响。 */
   diag?: BiliSearchDiag;
+  /** 被判定为单 P 超长、直接跳过的条数（多 P 合集不计入）。 */
+  skippedOverlong?: number;
 }
 
 export interface BiliAudio {
@@ -121,8 +182,10 @@ export interface DownloadedAudio extends BiliAudio {
 /** 真实实现与测试替身共用的一套接口。 */
 export interface BiliClient {
   search(keyword: string, limit?: number): Promise<SearchHit[]>;
-  /** 下载到 `dest`；内部会重取 playurl、对 412/失效做重试。 */
-  fetch(bvid: string, dest: string, maxBytes: number): Promise<DownloadedAudio>;
+  /** 下载到 `dest`；内部会重取 playurl、对 412/失效做重试。传 `cid` 只下那一分 P。 */
+  fetch(bvid: string, dest: string, maxBytes: number, opts?: { cid?: number }): Promise<DownloadedAudio>;
+  /** 取分 P 信息；测试替身可以不实现，此时不区分多 P / 单 P。 */
+  view?(bvid: string): Promise<BiliVideoInfo>;
 }
 
 export function isBvid(text: string): boolean {
@@ -232,6 +295,86 @@ export async function searchBili(
     });
 }
 
+/** 取视频信息与分 P 列表（`/x/web-interface/view`）。 */
+export async function videoInfoOf(bvid: string): Promise<BiliVideoInfo> {
+  const view = await jsonGet<{
+    code: number;
+    message?: string;
+    data?: {
+      title?: string;
+      duration?: number;
+      pages?: Array<{ cid?: number; page?: number; part?: string; duration?: number }>;
+    };
+  }>(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`);
+  if (view.code !== 0 || !view.data) throw new Error(`取视频信息失败 code=${view.code} ${view.message ?? ''}`.trim());
+  const pages = (view.data.pages ?? [])
+    .filter((page) => Number(page.cid) > 0)
+    .map((page) => ({
+      cid: Number(page.cid),
+      page: Number(page.page) || 0,
+      part: String(page.part ?? ''),
+      durationSec: Number(page.duration) || 0,
+    }));
+  return {
+    title: String(view.data.title ?? ''),
+    durationSec: Number(view.data.duration) || 0,
+    pages,
+  };
+}
+
+/** 查 `view` 的并发数与间隔：只查超长候选，几条而已，别把风控惹毛。 */
+const VIEW_CONCURRENCY = 3;
+const VIEW_SPACING_MS = 250;
+
+/**
+ * 只对超长候选批量查 `view`，区分「多 P 合集」与「单 P 超长」：
+ * - `pages.length > 1`：多 P 合集，保留并带上分 P 列表（每 P 标 `overlong`）；
+ * - 单 P 或 `view` 查不到（限流 / 网络失败）：按单 P 超长跳过，不计入候选。
+ * 查不到时跳过而不是按多 P 放行：下载两小时音频的代价太大，宁可让用户换一条。
+ * 没有提供 `view` 的替身（老调用方 / 单测）保持原行为，全部原样返回。
+ */
+export async function classifyOverlongHits(
+  hits: SearchHit[],
+  view: BiliClient['view'],
+): Promise<{ hits: SearchHit[]; skipped: SearchHit[] }> {
+  if (!view) return { hits, skipped: [] };
+  const targets = hits.filter((hit) => isOverlong(hit));
+  if (!targets.length) return { hits, skipped: [] };
+  const results = new Map<string, BiliVideoInfo | Error>();
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < targets.length) {
+      const hit = targets[cursor++]!;
+      try {
+        results.set(hit.bvid, await view(hit.bvid));
+      } catch (err) {
+        results.set(hit.bvid, err instanceof Error ? err : new Error(String(err)));
+      }
+      if (cursor < targets.length) await wait(VIEW_SPACING_MS);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(VIEW_CONCURRENCY, targets.length) }, worker));
+  const kept: SearchHit[] = [];
+  const skipped: SearchHit[] = [];
+  for (const hit of hits) {
+    const info = results.get(hit.bvid);
+    if (!info) { kept.push(hit); continue; }
+    if (info instanceof Error) { skipped.push(hit); continue; }
+    const pages = info.pages ?? [];
+    if (pages.length > 1) {
+      kept.push({
+        ...hit,
+        durationSec: info.durationSec || hit.durationSec,
+        pages: pages.map((page) => ({ ...page, overlong: page.durationSec > OVERLONG_SEC })),
+        partCount: pages.length,
+      });
+    } else {
+      skipped.push(hit);
+    }
+  }
+  return { hits: kept, skipped };
+}
+
 const escapeRe = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** 标题 + UP 主名：附加片段可以是歌名后的人名 / 团体名，所以作者也参与匹配。 */
@@ -327,7 +470,7 @@ export function rankHits(hits: SearchHit[], keyword: string, excludeWords = ''):
           if (new RegExp(`(?:不是|并非|非|没有|无)${escapeRe(t)}`).test(plain)) score -= 30;
         }
       }
-      if (BAD_TITLE.test(low)) score -= 20;
+      if (badTitleRe(hit).test(low)) score -= 20;
       if (CLICKBAIT_TITLE.test(low)) score -= 8;
       // 非版本查询才把「现场 / 翻唱」当减分项；用户点名要某个版本时不该反过来扣它。
       if (!suffixIntent && isRendition(low) && !GOOD_TITLE.test(low)) score -= 6;
@@ -337,6 +480,10 @@ export function rankHits(hits: SearchHit[], keyword: string, excludeWords = ''):
       // 原始名次只做很轻的决胜，避免完全无视 B 站的相关度。
       score += Math.max(0, 1 - index * 0.05);
       if (hit.durationSec >= 90 && hit.durationSec <= 600) score += 2;
+      // 超长合集 / 循环视频即使标题匹配也不能排到正常单曲前面。
+      if (isOverlong(hit)) score -= 10;
+      // 多 P 合集可选分 P，但整条仍比正常单曲重，稍微降一点让单曲优先。
+      else if ((hit.partCount ?? 0) > 1) score -= 6;
       const artist = songLevel(level) ? artistOf(hit.title, match.name, fullPhrase || base) : '';
       return { ...hit, score: Math.round(score * 10) / 10, matchLevel: level, artist };
     })
@@ -365,9 +512,11 @@ export function pickCandidates(hits: SearchHit[], keyword: string, limit = 6): B
       const low = hit.title.toLowerCase();
       const warnings: string[] = [];
       if (level === 'partial' || level === 'none') warnings.push('partial');
-      if (BAD_TITLE.test(low)) warnings.push('bad-title');
+      if (badTitleRe(hit).test(low)) warnings.push('bad-title');
       if (CLICKBAIT_TITLE.test(low)) warnings.push('clickbait');
       if (hit.durationSec > 0 && hit.durationSec < 60) warnings.push('short');
+      if (isOverlong(hit)) warnings.push('overlong');
+      if ((hit.partCount ?? 0) > 1) warnings.push(`multi-part:${hit.partCount}`);
       if (qualifiers.length > 0 && !hasAll(hit, qualifiers)) warnings.push('missing-qualifier');
       if (!suffixIntent && isRendition(low) && !GOOD_TITLE.test(low)) {
         const kinds = renditionKinds(low);
@@ -379,7 +528,7 @@ export function pickCandidates(hits: SearchHit[], keyword: string, limit = 6): B
     });
     const topHit = out[0];
     const secondHit = out[1];
-    if (topHit && secondHit && !BAD_TITLE.test(secondHit.title.toLowerCase())) {
+    if (topHit && secondHit && !badTitleRe(secondHit).test(secondHit.title.toLowerCase())) {
       const gap = (topHit.score ?? 0) - (secondHit.score ?? 0);
       const topArtist = topHit.artist ?? artistOf(topHit.title, base, fullPhrase || base);
       const secondArtist = secondHit.artist ?? artistOf(secondHit.title, base, fullPhrase || base);
@@ -410,11 +559,16 @@ export function pickCandidates(hits: SearchHit[], keyword: string, limit = 6): B
   const low = top.title.toLowerCase();
   const duration = top.durationSec;
   const short = duration > 0 && duration < 60;
+  const overlong = isOverlong(top);
   const missingQualifier = qualifiers.length > 0 && !hasAll(top, qualifiers);
   const topFull = fullPhrase !== '' && corpusOf(top).includes(fullPhrase);
   const renditionOnly = !suffixIntent && isRendition(low) && !GOOD_TITLE.test(low);
   // 坏词、标题党、明显不是一首歌的时长、点名片段却没带上、只有翻唱/现场标记：都交给用户。
-  if (BAD_TITLE.test(low) || CLICKBAIT_TITLE.test(low) || short || missingQualifier || renditionOnly) {
+  if (badTitleRe(top).test(low) || CLICKBAIT_TITLE.test(low) || short || overlong || missingQualifier || renditionOnly) {
+    return { confident: false, reason: 'version', candidates: annotate(pool) };
+  }
+  // 多 P 合集要用户先选分 P，不能当成一首歌直接开跑。
+  if ((top.partCount ?? 0) > 1) {
     return { confident: false, reason: 'version', candidates: annotate(pool) };
   }
   if ((top.score ?? 0) < 8 && !topFull) {
@@ -422,7 +576,7 @@ export function pickCandidates(hits: SearchHit[], keyword: string, limit = 6): B
   }
   // 同名曲的多个版本：同一录音的不同搬运（原版 / 无损 / Hi-res）可以确定；
   // 不同歌手、或不同演绎（现场 / 翻唱 / remix）要问用户。
-  if (second && !BAD_TITLE.test(second.title.toLowerCase())) {
+  if (second && !badTitleRe(second).test(second.title.toLowerCase())) {
     const gap = (top.score ?? 0) - (second.score ?? 0);
     const topArtist = top.artist ?? artistOf(top.title, base, fullPhrase || base);
     const secondArtist = second.artist ?? artistOf(second.title, base, fullPhrase || base);
@@ -612,11 +766,12 @@ const VOCAL_HINT = /翻唱|弹唱|演唱|人声|vocal/i;
  * 只认强信号，宁可漏过滤也别误杀：带「弹唱 / 翻唱」的钢琴、吉他视频不按器乐处理。
  */
 export function junkReason(
-  hit: Pick<SearchHit, 'title' | 'durationSec' | 'typename' | 'liveStatus' | 'episodeCount'>,
+  hit: Pick<SearchHit, 'title' | 'durationSec' | 'typename' | 'liveStatus' | 'episodeCount' | 'partCount'>,
 ): BiliJunkReason | null {
   const title = String(hit.title || '');
   if ((hit.liveStatus ?? 0) > 0 || hit.typename === '直播' || JUNK_TITLE.live.test(title)) return 'live';
-  if ((hit.episodeCount ?? 0) > 1 || JUNK_TITLE.collection.test(title)) return 'collection';
+  // view 已确认是多 P 合集：合计时长长但每 P 可选，不按合集垃圾过滤。
+  if ((hit.partCount ?? 0) <= 1 && ((hit.episodeCount ?? 0) > 1 || JUNK_TITLE.collection.test(title))) return 'collection';
   if (JUNK_TITLE.tutorial.test(title)) return 'tutorial';
   if (JUNK_TITLE.clip.test(title)) return 'clip';
   if (INSTRUMENTAL_STRONG.test(title)) return 'instrumental';
@@ -648,7 +803,7 @@ export interface BiliSearchOptions {
 
 /** 面板搜索主链路：直接 BV/链接 → 分级搜索 → 相似度重排 + 过滤。 */
 export async function searchBiliWithFallback(
-  client: Pick<BiliClient, 'search'>,
+  client: Pick<BiliClient, 'search' | 'view'>,
   input: string,
   opts: BiliSearchOptions = {},
 ): Promise<BiliPick> {
@@ -737,6 +892,23 @@ export async function searchBiliWithFallback(
     if (bestSim >= stopAt) break;
   }
 
+  // 搜索接口不返回分 P；只对超长候选批量查 view。多 P 合集保留并带上分 P 列表，
+  // 单 P 超长（含 view 失败）直接移除，用 skippedOverlong 告诉调用方跳过了几条。
+  let skippedOverlong = 0;
+  const allHits = [...scored.values()];
+  if (client.view && allHits.some((item) => isOverlong(item.hit))) {
+    const classified = await classifyOverlongHits(allHits.map((item) => item.hit), client.view);
+    const skippedIds = new Set(classified.skipped.map((hit) => hit.bvid));
+    skippedOverlong = skippedIds.size;
+    for (const id of skippedIds) scored.delete(id);
+    const updated = new Map(classified.hits.map((hit) => [hit.bvid, hit]));
+    for (const item of scored.values()) {
+      const next = updated.get(item.hit.bvid);
+      if (next) item.hit = next;
+      item.junk = junkReason(item.hit);
+    }
+  }
+
   const { candidates, filteredReasons, confident, reason } = pickPanelCandidates(
     [...scored.values()], plan, candidateLimit,
   );
@@ -750,8 +922,9 @@ export async function searchBiliWithFallback(
     attempts,
     filtered,
     filteredReasons,
+    ...(skippedOverlong ? { skippedOverlong } : {}),
   };
-  return { confident, reason, candidates, diag };
+  return { confident, reason, candidates, diag, ...(skippedOverlong ? { skippedOverlong } : {}) };
 }
 
 /** 把聚合后的候选按相似度重排、标注匹配级别与风险，并给出面板可用的置信度。 */
@@ -783,6 +956,7 @@ function pickPanelCandidates(
     const warnings: string[] = [];
     if (level === 'partial' || level === 'none') warnings.push('partial');
     if (item.junk === 'short' || (item.hit.durationSec > 0 && item.hit.durationSec < 60)) warnings.push('short');
+    if (isOverlong(item.hit)) warnings.push('overlong');
     if (item.junk && item.junk !== 'short') warnings.push('bad-title');
     return {
       ...item.hit,
@@ -800,6 +974,10 @@ function pickPanelCandidates(
   if (top.sim < 0.6) return { candidates, filteredReasons, confident: false, reason: 'partial' };
   const blocking = (candidates[0]?.warnings ?? []).some((warning) => isBlockingWarning(warning));
   if (blocking) return { candidates, filteredReasons, confident: false, reason: 'version' };
+  // 多 P 合集要用户先展开选一个分 P，不能当整条视频直接生成。
+  if ((candidates[0]?.partCount ?? 0) > 1) {
+    return { candidates, filteredReasons, confident: false, reason: 'version' };
+  }
   if (second && !second.junk
     && Math.abs(top.sim - second.sim) < 0.08
     && renditionKinds(top.hit.title) !== renditionKinds(second.hit.title)) {
@@ -808,19 +986,31 @@ function pickPanelCandidates(
   return { candidates, filteredReasons, confident: true, reason: 'ok' };
 }
 
-/** 视频信息 + 音频流地址（dash 里码率最高那轨：分离与变声都吃音质，多几 MB 值得）。 */
-export async function audioUrlOf(bvid: string): Promise<BiliAudio> {
+/**
+ * 视频信息 + 音频流地址（dash 里码率最高那轨：分离与变声都吃音质，多几 MB 值得）。
+ * 传了 `cid` 就只取那一分 P 的音频；标题与时长也换成该分 P 的，方便入库。
+ */
+export async function audioUrlOf(bvid: string, cid?: number): Promise<BiliAudio> {
   const view = await jsonGet<{
     code: number;
-    data?: { cid?: number; title?: string; owner?: { name?: string }; duration?: number };
+    data?: {
+      cid?: number;
+      title?: string;
+      owner?: { name?: string };
+      duration?: number;
+      pages?: Array<{ cid?: number; page?: number; part?: string; duration?: number }>;
+    };
   }>(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`);
   if (view.code !== 0 || !view.data?.cid) throw new Error(`取视频信息失败 code=${view.code}`);
-  const cid = view.data.cid;
+  const pages = view.data.pages ?? [];
+  const explicit = Number.isInteger(cid) && (cid ?? 0) > 0;
+  const wanted = explicit ? cid! : view.data.cid;
+  const page = explicit ? pages.find((item) => Number(item.cid) === wanted) : undefined;
   const play = await jsonGet<{
     code: number;
     message?: string;
     data?: { dash?: { audio?: { baseUrl?: string; mimeType?: string; bandwidth?: number }[] } };
-  }>(`https://api.bilibili.com/x/player/playurl?bvid=${bvid}&cid=${cid}&fnval=16&fnver=0&fourk=1`);
+  }>(`https://api.bilibili.com/x/player/playurl?bvid=${bvid}&cid=${wanted}&fnval=16&fnver=0&fourk=1`);
   if (play.code !== 0) throw new Error(`取播放地址失败 code=${play.code} ${play.message ?? ''}`.trim());
   const list = play.data?.dash?.audio ?? [];
   if (!list.length) throw new Error('这个视频没有独立音频轨（可能是直播/番剧，需要登录）');
@@ -829,9 +1019,9 @@ export async function audioUrlOf(bvid: string): Promise<BiliAudio> {
   return {
     url: best.baseUrl,
     mime: best.mimeType ?? 'audio/mp4',
-    title: String(view.data.title ?? ''),
+    title: String(page?.part ?? view.data.title ?? ''),
     author: String(view.data.owner?.name ?? ''),
-    durationSec: Number(view.data.duration ?? 0) || 0,
+    durationSec: Number(page?.duration ?? view.data.duration ?? 0) || 0,
   };
 }
 
@@ -859,13 +1049,13 @@ export async function downloadAudio(
   bvid: string,
   dest: string,
   maxBytes = 200 * 1024 * 1024,
-  opts: { attempts?: number } = {},
+  opts: { attempts?: number; cid?: number } = {},
 ): Promise<DownloadedAudio> {
   const attempts = Math.max(1, opts.attempts ?? 3);
   let last: unknown;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
-      const info = await audioUrlOf(bvid);
+      const info = await audioUrlOf(bvid, opts.cid);
       const bytes = await downloadOnce(info.url, dest, maxBytes);
       return { ...info, bytes };
     } catch (err) {
@@ -879,5 +1069,6 @@ export async function downloadAudio(
 /** 默认客户端：搜索 + 下载；测试注入替身，不走网络。 */
 export const defaultBiliClient: BiliClient = {
   search: (keyword, limit) => searchBili(keyword, limit),
-  fetch: (bvid, dest, maxBytes) => downloadAudio(bvid, dest, maxBytes),
+  fetch: (bvid, dest, maxBytes, opts) => downloadAudio(bvid, dest, maxBytes, opts),
+  view: (bvid) => videoInfoOf(bvid),
 };

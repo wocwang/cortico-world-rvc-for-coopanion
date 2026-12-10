@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  downloadAudio, extractBvid, isBvid, junkReason, normalizeBiliQuery, pickCandidates, rankHits,
-  searchBiliWithFallback, songTitleFromBili, titleSimilarity, type BiliClient, type SearchHit,
+  audioUrlOf, classifyOverlongHits, downloadAudio, extractBvid, isBvid, isOverlong, junkReason,
+  normalizeBiliQuery, pickCandidates, rankHits, searchBiliWithFallback, songTitleFromBili, titleSimilarity,
+  type BiliClient, type SearchHit,
 } from '../src/bili.ts';
 
 const hit = (bvid: string, title: string, extra: Partial<SearchHit> = {}): SearchHit => ({
@@ -77,6 +78,38 @@ describe('B 站候选打分', () => {
     const short = pickCandidates([hit('BV0000000001', '起风了 官方MV', { durationSec: 30 })], '起风了');
     expect(short.confident).toBe(false);
     expect(short.reason).toBe('version');
+  });
+
+  it('超长合集标 blocking 且排不到正常单曲前面，正常时长不受影响', () => {
+    const normal = pickCandidates([hit('BV0000000001', '起风了 官方MV', { durationSec: 310 })], '起风了');
+    expect(normal.confident).toBe(true);
+    expect(normal.candidates[0]!.warnings).not.toContain('overlong');
+
+    const pick = pickCandidates([
+      hit('BV0000000002', '【吉卜力经典】起风了 音频完整版（有字幕）', { durationSec: 7612, play: 9_000_000 }),
+      hit('BV0000000001', '起风了 官方MV', { durationSec: 310, play: 1_000_000 }),
+    ], '起风了');
+    expect(pick.candidates[0]!.bvid).toBe('BV0000000001');
+    const long = pick.candidates.find((candidate) => candidate.bvid === 'BV0000000002')!;
+    expect(long.warnings).toContain('overlong');
+    // 首选是正常单曲，所以仍可确定；只有超长候选时才降级。
+    expect(pick.confident).toBe(true);
+
+    const onlyLong = pickCandidates([
+      hit('BV0000000003', '【吉卜力经典】起风了 音频完整版（有字幕）', { durationSec: 7612 }),
+    ], '起风了');
+    expect(onlyLong.confident).toBe(false);
+    expect(onlyLong.reason).toBe('version');
+    expect(onlyLong.candidates[0]!.warnings).toContain('overlong');
+  });
+
+  it('标题关键词只在本身偏长时参与判定，时长仍是硬指标', () => {
+    expect(isOverlong({ title: '起风了 歌单', durationSec: 610 })).toBe(true);
+    expect(isOverlong({ title: '起风了 歌单', durationSec: 400 })).toBe(false);
+    expect(isOverlong({ title: '起风了 完整版', durationSec: 240 })).toBe(false);
+    // 时长未知（直接 BV / 链接）时不靠标题硬判。
+    expect(isOverlong({ title: '起风了 2小时循环', durationSec: 0 })).toBe(false);
+    expect(isOverlong({ title: '普通标题', durationSec: 901 })).toBe(true);
   });
 
   it('点名版本后缀时，没带后缀的候选不进首选', () => {
@@ -416,5 +449,131 @@ describe('面板搜索：分级降级与直接 BV', () => {
     const pick = await searchBiliWithFallback(client, '根本不存在的歌曲 XYZQWERTY');
     expect(pick.confident).toBe(false);
     expect(pick.reason === 'weak-match' || pick.reason === 'partial').toBe(true);
+  });
+});
+
+describe('多 P 合集与单 P 超长', () => {
+  const long = (bvid: string, title: string, durationSec = 7200): SearchHit =>
+    hit(bvid, title, { durationSec });
+
+  it('多 P 保留并列出分 P，单 P 超长跳过，正常时长不查 view', async () => {
+    const calls: string[] = [];
+    const view = async (bvid: string) => {
+      calls.push(bvid);
+      if (bvid === 'BVMULTI') {
+        return {
+          title: '华语金曲合集',
+          durationSec: 7200,
+          pages: [
+            { cid: 111, page: 1, part: '第一首', durationSec: 240 },
+            { cid: 222, page: 2, part: '第二首', durationSec: 260 },
+          ],
+        };
+      }
+      return { title: '超长单曲', durationSec: 7200, pages: [{ cid: 333, page: 1, part: '超长单曲', durationSec: 7200 }] };
+    };
+    const result = await classifyOverlongHits([
+      long('BVMULTI', '华语金曲合集'),
+      long('BVSINGLE', '超长单曲'),
+      hit('BVNORMAL', '起风了 官方MV', { durationSec: 240 }),
+    ], view);
+    expect(result.hits.map((item) => item.bvid)).toEqual(['BVMULTI', 'BVNORMAL']);
+    expect(result.hits[0]!.partCount).toBe(2);
+    expect(result.hits[0]!.pages?.map((page) => page.cid)).toEqual([111, 222]);
+    expect(result.hits[0]!.pages?.[1]!.overlong).toBe(false);
+    expect(result.skipped.map((item) => item.bvid)).toEqual(['BVSINGLE']);
+    // 只对超长的那两条查 view。
+    expect(calls.sort()).toEqual(['BVMULTI', 'BVSINGLE']);
+  });
+
+  it('view 失败按单 P 超长跳过，不放行两小时音频', async () => {
+    const result = await classifyOverlongHits([long('BVFAIL', '超长视频')], async () => {
+      throw new Error('HTTP 412');
+    });
+    expect(result.hits).toHaveLength(0);
+    expect(result.skipped.map((item) => item.bvid)).toEqual(['BVFAIL']);
+  });
+
+  it('没有 view 的替身保持原行为，不误判', async () => {
+    const hits = [long('BVOLD', '超长视频')];
+    const result = await classifyOverlongHits(hits, undefined);
+    expect(result.hits).toEqual(hits);
+    expect(result.skipped).toEqual([]);
+  });
+
+  it('多 P 不因「合集」被标 bad-title / overlong，但仍提示 multi-part', () => {
+    const pick = pickCandidates([{
+      ...long('BVMULTI', '华语金曲合集'),
+      partCount: 40,
+      pages: [{ cid: 1, page: 1, part: '第一首', durationSec: 240 }],
+    }], '华语金曲');
+    expect(pick.candidates[0]!.warnings).not.toContain('overlong');
+    expect(pick.candidates[0]!.warnings).not.toContain('bad-title');
+    expect(pick.candidates[0]!.warnings).toContain('multi-part:40');
+    // 需要用户先选分 P，不能当成一首歌直接开跑。
+    expect(pick.confident).toBe(false);
+  });
+
+  it('面板搜索跳过单 P 超长并统计条数，多 P 带分 P 列表', async () => {
+    const client: Pick<BiliClient, 'search' | 'view'> = {
+      search: async () => [
+        long('BVSINGLE', '晴天 完整版', 7200),
+        long('BVMULTI', '晴天 合集', 7200),
+        hit('BVNORMAL', '晴天 官方MV', { durationSec: 240 }),
+      ],
+      view: async (bvid) => bvid === 'BVMULTI'
+        ? {
+          title: '晴天 合集',
+          durationSec: 7200,
+          pages: [
+            { cid: 11, page: 1, part: '晴天 第一版', durationSec: 240 },
+            { cid: 22, page: 2, part: '晴天 第二版', durationSec: 250 },
+          ],
+        }
+        : { title: '晴天 完整版', durationSec: 7200, pages: [{ cid: 33, page: 1, part: '晴天 完整版', durationSec: 7200 }] },
+    };
+    const pick = await searchBiliWithFallback(client, '晴天');
+    expect(pick.skippedOverlong).toBe(1);
+    expect(pick.diag?.skippedOverlong).toBe(1);
+    expect(pick.candidates.map((item) => item.bvid)).not.toContain('BVSINGLE');
+    const multi = pick.candidates.find((item) => item.bvid === 'BVMULTI')!;
+    expect(multi.partCount).toBe(2);
+    expect(multi.pages?.map((page) => page.part)).toEqual(['晴天 第一版', '晴天 第二版']);
+  });
+});
+
+describe('分 P 下载带 cid', () => {
+  const respond = (body: unknown): Response => ({
+    ok: true,
+    status: 200,
+    json: async () => body,
+    arrayBuffer: async () => new Uint8Array(),
+  }) as unknown as Response;
+
+  it('playurl 用选中的 cid，标题与时长取分 P 的', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes('/view')) {
+        return respond({
+          code: 0,
+          data: {
+            cid: 111,
+            title: '华语金曲合集',
+            duration: 7200,
+            pages: [
+              { cid: 111, page: 1, part: '第一首', duration: 240 },
+              { cid: 222, page: 2, part: '第二首', duration: 260 },
+            ],
+          },
+        });
+      }
+      return respond({ code: 0, data: { dash: { audio: [{ baseUrl: 'https://audio/x', mimeType: 'audio/mp4', bandwidth: 128000 }] } } });
+    }));
+    const info = await audioUrlOf('BVMULTI', 222);
+    expect(urls.some((url) => url.includes('/playurl') && url.includes('cid=222'))).toBe(true);
+    expect(info.title).toBe('第二首');
+    expect(info.durationSec).toBe(260);
   });
 });
