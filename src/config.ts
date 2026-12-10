@@ -71,7 +71,7 @@ export interface RvcConfigSection {
   codeDir: string;
   /**
    * 模型资产目录（`hubert_base/`、`rmvpe/`）。空为插件数据目录下的 `assets`。
-   * 资产约 587 MB，首次使用在面板里安装（断点续传、SHA-256 校验），不随包分发。
+   * 资产约 370 MB，首次使用在面板里安装（断点续传、SHA-256 校验），不随包分发。
    */
   assetsDir: string;
   /**
@@ -80,7 +80,7 @@ export interface RvcConfigSection {
    */
   pythonPath: string;
   /**
-   * 借用 base 解释器与 ffmpeg 的 gpt-sovits 运行时目录（含 `runtime/python.exe`）。
+   * 借用 base 解释器的 gpt-sovits 运行时目录（含 `runtime/python.exe`）；里面的 ffmpeg 也会被复用。
    * 空为在 `<部署根>/runtimes/gpt-sovits/` 下自动挑一个可用版本。
    */
   runtimeDir: string;
@@ -324,9 +324,9 @@ const TEXT = {
     f0OctaveFix: { title: '八度修复（只升不降）', description: '人声里几个人差一个八度一起唱时，RMVPE 可能被拉到低八度。开启后按 dsh-singinglab 的四条规则（窗口内跳变、重复段 DTW 对照、短时掉八度、边界防拆断）生成只升不降的 f0 修复曲线，再交给 f0 注入使用；不会降八度。只在拆主唱开启、确实存在第二个声部时才有意义：单声部素材上它可能把本来正确的主唱误升八度。默认关。保存后下一次转换即生效，无需重启引擎；RVC_F0_OCTAVE_FIX=1 仅作为请求没带时的兜底。' },
     f0Method: { title: '音高跟踪器', description: 'rmvpe 与训练标签同源，真实人声最稳；sw2 用 SwiftF0 打底，适合纯音、器乐、口哨、弱谐波高音等素材，真实高音人声可能向上翻八度。默认 rmvpe。保存后下一次转换即生效，无需重启引擎；RVC_F0_METHOD=sw2 仅作为请求没带时的兜底。' },
     codeDir: { title: '推理代码目录', description: 'RVC 源码目录；留空用扩展包自带的 vendor/rvc（只含代码，不含权重）。' },
-    assetsDir: { title: '模型资产目录', description: 'hubert_base 与 rmvpe 所在目录；留空为插件数据目录下的 assets。约 587 MB，首次使用在面板里安装，不随包分发。' },
+    assetsDir: { title: '模型资产目录', description: 'hubert_base 与 rmvpe 所在目录；留空为插件数据目录下的 assets。约 370 MB，首次使用在面板里安装，不随包分发。' },
     pythonPath: { title: '派生 venv 的 python.exe', description: '留空为插件数据目录下的 venv\\Scripts\\python.exe。派生 venv 以 gpt-sovits 运行时为 base，不复制整套运行时。' },
-    runtimeDir: { title: 'gpt-sovits 运行时目录', description: '派生 venv 的 base，也借它的 ffmpeg；留空自动挑部署里最新的一个。' },
+    runtimeDir: { title: 'gpt-sovits 运行时目录', description: '派生 venv 的 base；其 runtime 目录里的 ffmpeg 会优先复用，留空自动挑部署里最新的一个。' },
     voicesDir: { title: '音色目录', description: '放 .pth 与同名 .index；留空为插件数据目录下的 voices。' },
     httpApi: { title: '开放本机变声接口', description: '给其他插件用：POST /convert 上传音频，拿回变声后的音频。只监听 127.0.0.1。' },
     httpPort: { title: '接口端口', description: '默认 9881；与别的程序冲突时换一个。' },
@@ -374,9 +374,9 @@ const TEXT = {
     f0OctaveFix: { title: 'Octave fix (raise only)', description: 'When several voices an octave apart sing together, RMVPE can be pulled an octave low. With this on, the four rules from dsh-singinglab (in-window jumps, repeated-pass DTW comparison, short octave drops, boundary break guard) build a raise-only f0 plan and feed it to f0 injection; it never lowers an octave. It only makes sense when lead splitting is on and a second voice really exists: on single-voice material it can wrongly push the real lead up an octave. Off by default. Applies to the next conversion immediately, with no engine restart; RVC_F0_OCTAVE_FIX=1 is only the fallback when the request does not carry it.' },
     f0Method: { title: 'Pitch tracker', description: 'rmvpe matches the training labels and is the steadiest on real singing; sw2 (SwiftF0 base) suits pure tones, instruments, whistles and weak-harmonic high notes, but may jump an octave up on real high vocals. Default rmvpe. Applies to the next conversion immediately, with no engine restart; RVC_F0_METHOD=sw2 is only the fallback when the request does not carry it.' },
     codeDir: { title: 'Inference code folder', description: 'RVC source folder; empty uses the bundled vendor/rvc (code only, no weights).' },
-    assetsDir: { title: 'Model assets folder', description: 'Where hubert_base and rmvpe live; empty uses assets under the plugin data folder. About 587 MB, installed from the panel on first use; not shipped in the package.' },
+    assetsDir: { title: 'Model assets folder', description: 'Where hubert_base and rmvpe live; empty uses assets under the plugin data folder. About 370 MB, installed from the panel on first use; not shipped in the package.' },
     pythonPath: { title: 'Derived venv python.exe', description: 'Empty uses venv\\Scripts\\python.exe under the plugin data folder. The venv is based on the gpt-sovits runtime instead of copying it.' },
-    runtimeDir: { title: 'gpt-sovits runtime folder', description: 'Base of the derived venv and the source of ffmpeg; empty picks the newest one in the deployment.' },
+    runtimeDir: { title: 'gpt-sovits runtime folder', description: 'Base of the derived venv; an ffmpeg found in its runtime folder is reused first. Empty picks the newest one in the deployment.' },
     voicesDir: { title: 'Voices folder', description: 'Holds .pth files and matching .index files; empty uses voices under the plugin data folder.' },
     httpApi: { title: 'Serve the local conversion API', description: 'For other plugins: POST /convert with audio and get converted audio back. Loopback only.' },
     httpPort: { title: 'API port', description: 'Defaults to 9881; change it if something else uses that port.' },

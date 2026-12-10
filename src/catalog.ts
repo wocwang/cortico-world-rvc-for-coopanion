@@ -1,7 +1,7 @@
 /**
  * 钉住的上游代码与模型资产：每个文件写明字节数、SHA-256 与按顺序尝试的来源。
  *
- * 包体只带推理源码（`vendor/rvc`，约 0.5 MB），**不带权重**：hubert / rmvpe / 示例音色共约 587 MB，
+ * 包体只带推理源码（`vendor/rvc`，约 0.5 MB），**不带权重**：hubert / rmvpe / 示例音色共约 910 MB，
  * 首次安装时下到插件数据目录（`<dataDir>/assets`、`<dataDir>/voices`），断点续传、校验通过才落位。
  *
  * 来源顺序：自有 ModelScope 仓库（`wocwang/rvc-for-coopanion`，七项资产均已上传且哈希一致）→
@@ -33,11 +33,13 @@ export interface PinnedFile {
   sources: readonly string[];
 }
 
-const MS_OWN = 'https://www.modelscope.cn/models/wocwang/rvc-for-coopanion/resolve/master';
+/** 自有魔搭仓库；ffmpeg 的副本（`ffmpeg/<zip>`）也放在这里，见 `src/ffmpeg.ts`。 */
+export const MODELSCOPE_REPO = 'wocwang/rvc-for-coopanion';
+export const MS_OWN = `https://www.modelscope.cn/models/${MODELSCOPE_REPO}/resolve/master`;
 /** 同一个魔搭仓库的下载接口（302 到 CDN）；`resolve` 链路改动时还能从这条走。 */
-const MS_API = 'https://www.modelscope.cn/api/v1/models/wocwang/rvc-for-coopanion/repo';
+export const MS_API = `https://www.modelscope.cn/api/v1/models/${MODELSCOPE_REPO}/repo`;
 /** 自有魔搭仓库的 `resolve` 与下载接口两端点，按「先 resolve 后 api」前置到其它来源之前。 */
-const msOwn = (path: string): readonly string[] => [
+export const msOwn = (path: string): readonly string[] => [
   `${MS_OWN}/${path}`,
   `${MS_API}?Revision=master&FilePath=${path}`,
 ];

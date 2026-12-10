@@ -107,10 +107,14 @@ describe('WAV 头', () => {
     expect(parseWav(Buffer.from('not a wav'))).toBeNull();
   });
 
-  it('时长显示成 m:ss', () => {
+  it('时长显示成 m:ss，满一小时显示 h:mm:ss', () => {
     expect(clock(0)).toBe('0:00');
     expect(clock(61.4)).toBe('1:01');
     expect(clock(3599)).toBe('59:59');
+    expect(clock(3600)).toBe('1:00:00');
+    // 7612 秒 = 2 小时 6 分 52 秒；旧实现显示成 126:52。
+    expect(clock(7612)).toBe('2:06:52');
+    expect(clock(7672)).toBe('2:07:52');
   });
 });
 

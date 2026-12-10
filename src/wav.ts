@@ -121,9 +121,11 @@ export function sliceWav(buf: Buffer, startSec: number, endSec: number): Buffer 
   return Buffer.concat([header, buf.subarray(info.dataStart + startFrame * frameBytes, info.dataStart + endFrame * frameBytes)]);
 }
 
-/** 秒数 → `m:ss`。 */
-export function clock(seconds: number): string {  const total = Math.max(0, Math.round(seconds));
-  const mm = Math.floor(total / 60);
+/** 秒数 → `m:ss`；满一小时显示 `h:mm:ss`。 */
+export function clock(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const hh = Math.floor(total / 3600);
+  const mm = Math.floor((total % 3600) / 60);
   const ss = String(total % 60).padStart(2, '0');
-  return `${mm}:${ss}`;
+  return hh > 0 ? `${hh}:${String(mm).padStart(2, '0')}:${ss}` : `${mm}:${ss}`;
 }

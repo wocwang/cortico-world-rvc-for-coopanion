@@ -72,6 +72,7 @@
     "build": "node scripts/build-webui.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
+    "ffmpeg:publish": "tsx scripts/ffmpeg-publish.mts",
     "prepublishOnly": "npm run build && npm test && npm run typecheck"
   },
   "devDependencies": {
