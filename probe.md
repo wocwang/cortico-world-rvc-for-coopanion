@@ -53,4 +53,7 @@
 
 - 补装清单确定为 `faiss-cpu`、`praat-parselmouth` 两项（`local-attention`/`torchfcpe`/`onnxruntime-gpu` 只在大模型/其它 F0 方法用到，先不装）。
 - 引擎 = 常驻 python worker + JSON 行协议；模型常驻显存（约 0.6 GB，可与 gpt-sovits 共存）。
-- `RVC_CUDA_GRAPH`（默认开）会按输入长度缓存图，长度分布离散时可关或限制 `RVC_CUDA_GRAPH_MAX_CACHE`。
+- `RVC_CUDA_GRAPH`（0.5.7 起默认关）会按输入长度缓存图；静音点分片造成长度离散时每片都要重捕，
+  实测反而更慢且多占显存。需要时用 `RVC_CUDA_GRAPH=1` 打开，缓存已限制为每模型 1 张 /
+  1536 MB（`RVC_CUDA_GRAPH_MAX_CACHE` / `RVC_CUDA_GRAPH_MAX_MB`），空闲显存低于
+  3 GB（`RVC_CUDA_GRAPH_MIN_FREE_MB`）不再捕图。
