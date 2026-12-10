@@ -31,7 +31,7 @@
  */
 import { writeFile } from 'node:fs/promises';
 import {
-  isRendition, isSuffixMarker, norm, renditionKinds, songMatchLevel, splitQuery, stripTags, tailAfter,
+  isRendition, isSuffixMarker, norm, renditionKinds, songCoreText, songMatchLevel, splitQuery, stripTags, tailAfter,
   type SongMatchLevel,
 } from './match.ts';
 
@@ -55,6 +55,27 @@ export interface SearchHit {
    * rendition-conflict 是提示，由模型结合对话判断。
    */
   warnings?: string[];
+  /** B 站分区名（如「音乐」「演奏」「直播」），用来判断直播 / 器乐。 */
+  typename?: string;
+  /** 直播状态；>0 多半是直播间。 */
+  liveStatus?: number;
+  /** 合集 / 多 P 的集数；>1 说明是合集分 P，不是单曲。 */
+  episodeCount?: number;
+  /** 面板搜索用：这条候选是第几级 query 搜出来的（1 起；0 表示直接 BV）。 */
+  sourceTier?: number;
+}
+
+/** 面板搜索的可排障信息：哪一级命中、用了什么关键词、过滤了多少条。 */
+export interface BiliSearchDiag {
+  /** 命中的 query 级别：0 = 直接 BV / 链接，1 起 = 分级搜索。 */
+  tier: number;
+  /** 命中时实际用的搜索词。 */
+  keyword: string;
+  /** 每一级尝试过的关键词与命中条数，排障用。 */
+  attempts: Array<{ tier: number; keyword: string; hits: number; relevant: number }>;
+  /** 过滤掉的条数与原因计数。 */
+  filtered: number;
+  filteredReasons: Record<string, number>;
 }
 
 /** 这些警告的候选不允许桌宠自动开始；其余警告只提示模型结合对话判断。 */
@@ -81,6 +102,8 @@ export interface BiliPick {
   reason: BiliReason;
   /** 按相关度倒序的候选（最多 `limit` 条），每条带 `matchLevel` 与 `warnings`。 */
   candidates: SearchHit[];
+  /** 面板搜索的排障信息；老调用方不传也不影响。 */
+  diag?: BiliSearchDiag;
 }
 
 export interface BiliAudio {
@@ -193,13 +216,20 @@ export async function searchBili(
   return rows
     .filter((r) => typeof r.bvid === 'string')
     .slice(0, limit)
-    .map((r) => ({
-      bvid: String(r.bvid),
-      title: stripTags(String(r.title ?? '')),
-      author: String((r.author as string) ?? ''),
-      durationSec: durationToSec(String(r.duration ?? '')),
-      play: Number(r.play ?? 0) || 0,
-    }));
+    .map((r) => {
+      const typename = typeof r.typename === 'string' ? r.typename : undefined;
+      const episodeCount = Number.parseInt(String(r.episode_count_text ?? ''), 10);
+      return {
+        bvid: String(r.bvid),
+        title: stripTags(String(r.title ?? '')),
+        author: String((r.author as string) ?? ''),
+        durationSec: durationToSec(String(r.duration ?? '')),
+        play: Number(r.play ?? 0) || 0,
+        ...(typename ? { typename } : {}),
+        ...(Number(r.live_status) > 0 ? { liveStatus: Number(r.live_status) } : {}),
+        ...(Number.isFinite(episodeCount) && episodeCount > 1 ? { episodeCount } : {}),
+      };
+    });
 }
 
 const escapeRe = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -404,6 +434,378 @@ export function pickCandidates(hits: SearchHit[], keyword: string, limit = 6): B
     }
   }
   return { confident: true, reason: 'ok', candidates: annotate(pool) };
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * 面板搜索：查询归一化 → 分级降级 → 相似度重排 → 过滤
+ *
+ * 背景（2026-12-08 实测）：B 站搜索不认「整串视频标题」——带【】的完整标题
+ * `【全曲翻唱】整个KTV最拼命的春日影` 搜出来 20 条里没有目标，去掉方括号换成空格后
+ * 目标排在第 19 位。旧实现既没做归一化，又拿 `splitQuery` 的第一个词当歌名，
+ * 而 `songCoreText` 会把方括号段整段删掉，于是像「4K修复」「无损音质」这种
+ * 括号噪音被当成歌名，所有候选都被判成 partial/none，面板永远「没找到足够确定」。
+ * 这里改成：先用「标题全串」（只去括号壳与标点）保召回；不相关再逐级缩到
+ * 「歌名 + 歌手」「歌名」；候选按与原始查询的相似度排序，并滤掉直播/合集/切片/器乐。
+ * ---------------------------------------------------------------------------------------------- */
+
+/** 全角 ASCII → 半角；表意空格 → 普通空格。 */
+function toHalfWidth(text: string): string {
+  return String(text || '')
+    .replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/\u3000/g, ' ');
+}
+
+/** 标题全串的轻归一化：去 HTML、全半角、括号只去壳保留内容、标点/表情换空格。 */
+function lightCleanBiliQuery(input: string): string {
+  return toHalfWidth(stripTags(String(input || '')))
+    .replace(/[《》「」『』【】\[\]（）()]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** 画质 / 宣传 / 版本类噪音词（中文，子串匹配）。第一级「标题全串」保留它们保召回，降级时才删。 */
+const ZH_NOISE =
+  /官方版|官方|高清|超清|极清|蓝光|画质|无损音质|无损|高音质|音质|完整版|全集|纯享|收藏级|收藏向|修复版|修复|重制版|重制|动态歌词|歌词版|附歌词|带歌词|中文字幕|双语字幕|字幕|翻唱/g;
+/** 拉丁噪音词（按 token 精确匹配）。 */
+const LATIN_NOISE = new Set([
+  'mv', 'live', 'cover', 'feat', 'ft', 'hi', 'res', 'hires', 'official', 'video', 'music', 'inst',
+  'instrumental', 'karaoke',
+]);
+/** 4K / 1080P / 60fps 这类纯画质 token。 */
+const QUALITY_TOKEN = /^(?:\d{3,4}p|\d+k|\d{2,3}fps)$/;
+
+/** 在汉字与拉丁 / 数字之间插空格，避免「晴天MV」「官方MV」粘成一个词。 */
+function splitScripts(text: string): string {
+  return String(text || '')
+    .replace(/([\u3400-\u9fff])([A-Za-z0-9])/g, '$1 $2')
+    .replace(/([A-Za-z0-9])([\u3400-\u9fff])/g, '$1 $2');
+}
+
+function termsOf(text: string): string[] {
+  const out: string[] = [];
+  for (const part of splitScripts(text).replace(/[^\p{L}\p{N}\s]+/gu, ' ').split(/\s+/)) {
+    const token = norm(part);
+    if (!token || LATIN_NOISE.has(token) || QUALITY_TOKEN.test(token) || out.includes(token)) continue;
+    out.push(token);
+  }
+  return out;
+}
+
+/** 归一化后的查询计划：`full` 用于第一级检索与相似度基准，`clean`/`tiers` 用于降级。 */
+export interface BiliQueryPlan {
+  raw: string;
+  /** 标题全串：只去括号壳、标点与全半角，保留噪音词以保召回。 */
+  full: string;
+  /** 去噪音词后的「歌名 + 歌手」。 */
+  clean: string;
+  /** 去噪音后的词。 */
+  terms: string[];
+  /** 书名号 / 「」里的歌名（若认出）。 */
+  songHint: string;
+  /** 分级检索词，从长到短，去重后最多 4 条。 */
+  tiers: string[];
+}
+
+function bookTitleOf(raw: string): string {
+  const m = /《([^》]+)》/.exec(raw) || /「([^」]+)」/.exec(raw) || /『([^』]+)』/.exec(raw);
+  return norm(m?.[1] ?? '');
+}
+
+/** 把用户输入拆成分级检索词：标题全串 → 歌名 + 歌手 → 歌名。 */
+export function normalizeBiliQuery(input: string): BiliQueryPlan {
+  const raw = String(input || '').trim();
+  const full = lightCleanBiliQuery(raw);
+  const songHint = bookTitleOf(raw);
+  const stripped = toHalfWidth(stripTags(raw))
+    .replace(/[《》「」『』【】\[\]（）()]/g, ' ')
+    .replace(ZH_NOISE, ' ');
+  const terms = termsOf(stripped);
+  const clean = terms.join(' ');
+  const tiers: string[] = [];
+  const add = (text: string): void => {
+    const value = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!value || tiers.some((item) => norm(item) === norm(value))) return;
+    tiers.push(value);
+  };
+  add(full);
+  add(clean);
+  add(songHint);
+  if (terms.length >= 2) add(terms.slice(0, 2).join(' '));
+  if (terms.length >= 1) add(terms[0]!);
+  if (terms.length >= 2) add(terms[terms.length - 1]!);
+  return { raw, full, clean, terms, songHint, tiers: tiers.slice(0, 4) };
+}
+
+function bigramSet(text: string): Set<string> {
+  const set = new Set<string>();
+  for (let i = 0; i + 1 < text.length; i += 1) set.add(text.slice(i, i + 2));
+  return set;
+}
+
+function diceSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return a.includes(b) || b.includes(a) ? 1 : 0;
+  const left = bigramSet(a);
+  const right = bigramSet(b);
+  let overlap = 0;
+  for (const gram of left) if (right.has(gram)) overlap += 1;
+  return (2 * overlap) / (left.size + right.size);
+}
+
+/** 标题里「像不像同一首歌」的那部分：去括号段、画质词与演绎后缀（现场 / MV / 翻唱…）后的词。 */
+function identityTerms(text: string): string[] {
+  const core = songCoreText(String(text || ''));
+  const stripped = splitScripts(toHalfWidth(stripTags(core)))
+    .replace(/[《》「」『』【】\[\]（）()]/g, ' ')
+    .replace(ZH_NOISE, ' ');
+  return termsOf(stripped).filter((token) => !isSuffixMarker(token));
+}
+
+function identityText(text: string): string {
+  const identity = identityTerms(text).join('');
+  return identity || norm(lightCleanBiliQuery(text));
+}
+
+/**
+ * 标题相似度（0–1）：主体相似度（剥掉画质 / 版本 / 演绎后缀后，用字符二元组 Dice
+ * 系数 + 查询词覆盖率比较「歌名 + 歌手」，容忍标点、括号、语序）占七成，
+ * 原句相似度（保留画质 / 版本词，鼓励直接命中用户粘贴的那条标题）占三成。
+ * 这样同名不同版本都能排上来，但用户贴的精确标题会排在同名前排。
+ */
+export function titleSimilarity(query: string, title: string, author = ''): number {
+  const q = identityText(query);
+  const t = identityText(title);
+  if (!q || !t) return 0;
+  const qVerbatim = norm(lightCleanBiliQuery(query));
+  const tVerbatim = norm(lightCleanBiliQuery(title));
+  let body = 1;
+  if (t !== q) {
+    const dice = diceSimilarity(q, t);
+    const qTokens = identityTerms(query);
+    const hay = `${t}${norm(author)}`;
+    const covered = qTokens.length ? qTokens.filter((token) => hay.includes(token)).length / qTokens.length : 0;
+    body = 0.55 * dice + 0.35 * covered;
+    if (t.includes(q)) body += 0.1;
+    else if (q.length >= 4 && q.includes(t) && t.length >= Math.ceil(q.length * 0.5)) body += 0.1;
+    body = Math.max(0, Math.min(1, body));
+  }
+  const verbatim = diceSimilarity(qVerbatim, tVerbatim);
+  return Math.max(0, Math.min(1, 0.7 * body + 0.3 * verbatim));
+}
+
+export type BiliJunkReason = 'live' | 'collection' | 'tutorial' | 'instrumental' | 'short' | 'clip';
+
+const JUNK_TITLE = {
+  live: /直播|录播|回放|直播间|live\s*room/i,
+  collection: /合集|合辑|串烧|联唱|歌单|一小时|\d+\s*小时|整张专辑|全收录|分p/i,
+  tutorial: /教学|教程|课堂|课程|讲解|技巧|lesson|tutorial/i,
+  clip: /切片|片段|试听|预览|\bcut\b/i,
+};
+const INSTRUMENTAL_STRONG = /伴奏|纯音乐|消音|无人声|instrumental|karaoke|off\s*vocal/i;
+const INSTRUMENTAL_HINT = /钢琴|吉他|指弹|演奏|器乐|piano|guitar/i;
+const VOCAL_HINT = /翻唱|弹唱|演唱|人声|vocal/i;
+
+/**
+ * 判断一条结果是不是「不是翻唱素材」：直播 / 合集分P / 教程 / 器乐无人声 / 短视频切片。
+ * 只认强信号，宁可漏过滤也别误杀：带「弹唱 / 翻唱」的钢琴、吉他视频不按器乐处理。
+ */
+export function junkReason(
+  hit: Pick<SearchHit, 'title' | 'durationSec' | 'typename' | 'liveStatus' | 'episodeCount'>,
+): BiliJunkReason | null {
+  const title = String(hit.title || '');
+  if ((hit.liveStatus ?? 0) > 0 || hit.typename === '直播' || JUNK_TITLE.live.test(title)) return 'live';
+  if ((hit.episodeCount ?? 0) > 1 || JUNK_TITLE.collection.test(title)) return 'collection';
+  if (JUNK_TITLE.tutorial.test(title)) return 'tutorial';
+  if (JUNK_TITLE.clip.test(title)) return 'clip';
+  if (INSTRUMENTAL_STRONG.test(title)) return 'instrumental';
+  if ((hit.typename === '演奏' || INSTRUMENTAL_HINT.test(title)) && !VOCAL_HINT.test(title)) return 'instrumental';
+  if (hit.durationSec > 0 && hit.durationSec < 60) return 'short';
+  return null;
+}
+
+interface ScoredHit {
+  hit: SearchHit;
+  /** 与 `plan.full` 的相似度。 */
+  sim: number;
+  tier: number;
+  keyword: string;
+  order: number;
+  junk: BiliJunkReason | null;
+}
+
+export interface BiliSearchOptions {
+  /** 每一级向接口要多少条，默认 30。 */
+  perTier?: number;
+  /** 返回给面板的候选上限，默认 20。 */
+  candidateLimit?: number;
+  /** 最多试几级，默认 4。 */
+  maxTiers?: number;
+  /** 相似度到这个值就认为「这一级已经命中」，不再往下缩，默认 0.6。 */
+  stopAt?: number;
+}
+
+/** 面板搜索主链路：直接 BV/链接 → 分级搜索 → 相似度重排 + 过滤。 */
+export async function searchBiliWithFallback(
+  client: Pick<BiliClient, 'search'>,
+  input: string,
+  opts: BiliSearchOptions = {},
+): Promise<BiliPick> {
+  const raw = String(input || '').trim();
+  const perTier = Math.max(5, opts.perTier ?? 30);
+  const candidateLimit = Math.max(1, opts.candidateLimit ?? 20);
+  const maxTiers = Math.max(1, opts.maxTiers ?? 4);
+  const stopAt = opts.stopAt ?? 0.6;
+
+  // 输入里含 BV 号或 bilibili 链接：直接解析，不再搜索。
+  const directBvid = extractBvid(raw);
+  if (directBvid) {
+    const hit: SearchHit = {
+      bvid: directBvid,
+      title: raw,
+      author: '',
+      durationSec: 0,
+      play: 0,
+      score: 1,
+      matchLevel: 'exact',
+      sourceTier: 0,
+    };
+    return {
+      confident: true,
+      reason: 'ok',
+      candidates: [hit],
+      diag: { tier: 0, keyword: directBvid, attempts: [], filtered: 0, filteredReasons: {} },
+    };
+  }
+
+  const plan = normalizeBiliQuery(raw);
+  const tiers = plan.tiers.slice(0, maxTiers);
+  const baseline = plan.full || plan.clean;
+  if (!tiers.length || !baseline) {
+    return {
+      confident: false,
+      reason: 'no-result',
+      candidates: [],
+      diag: { tier: 0, keyword: '', attempts: [], filtered: 0, filteredReasons: {} },
+    };
+  }
+
+  const scored = new Map<string, ScoredHit>();
+  const attempts: BiliSearchDiag['attempts'] = [];
+  let order = 0;
+  let lastKeyword = tiers[tiers.length - 1]!;
+  let lastTier = tiers.length;
+
+  for (let i = 0; i < tiers.length; i += 1) {
+    const keyword = tiers[i]!;
+    lastKeyword = keyword;
+    lastTier = i + 1;
+    let hits: SearchHit[] = [];
+    try {
+      hits = await client.search(keyword, perTier);
+    } catch (err) {
+      attempts.push({ tier: i + 1, keyword, hits: 0, relevant: 0 });
+      // 已经有候选就不要再因为「降级那一级网络失败」把结果丢掉；一条都没有才报错。
+      if (scored.size > 0) break;
+      if (i === tiers.length - 1) throw err;
+      continue;
+    }
+    let relevant = 0;
+    let bestSim = 0;
+    for (const hit of hits) {
+      if (!hit?.bvid) continue;
+      const sim = titleSimilarity(baseline, hit.title, hit.author);
+      const junk = junkReason(hit);
+      if (!junk && sim >= 0.35) relevant += 1;
+      if (!junk) bestSim = Math.max(bestSim, sim);
+      const prev = scored.get(hit.bvid);
+      if (!prev) {
+        scored.set(hit.bvid, {
+          hit: { ...hit, sourceTier: i + 1 },
+          sim,
+          tier: i + 1,
+          keyword,
+          order: order++,
+          junk,
+        });
+      } else if (sim > prev.sim) {
+        prev.sim = sim;
+      }
+    }
+    attempts.push({ tier: i + 1, keyword, hits: hits.length, relevant });
+    if (bestSim >= stopAt) break;
+  }
+
+  const { candidates, filteredReasons, confident, reason } = pickPanelCandidates(
+    [...scored.values()], plan, candidateLimit,
+  );
+  const filtered = Object.values(filteredReasons).reduce((sum, n) => sum + n, 0);
+  const topTier = candidates[0]?.sourceTier;
+  const diag: BiliSearchDiag = {
+    tier: topTier && topTier > 0 ? topTier
+      : (candidates.length ? lastTier : 0),
+    keyword: topTier === 0 ? candidates[0]!.bvid
+      : (attempts.find((item) => item.tier === topTier)?.keyword ?? lastKeyword),
+    attempts,
+    filtered,
+    filteredReasons,
+  };
+  return { confident, reason, candidates, diag };
+}
+
+/** 把聚合后的候选按相似度重排、标注匹配级别与风险，并给出面板可用的置信度。 */
+function pickPanelCandidates(
+  scored: ScoredHit[],
+  plan: BiliQueryPlan,
+  limit: number,
+): { candidates: SearchHit[]; filteredReasons: Record<string, number>; confident: boolean; reason: BiliReason } {
+  const filteredReasons: Record<string, number> = {};
+  for (const item of scored) {
+    if (item.junk) filteredReasons[item.junk] = (filteredReasons[item.junk] ?? 0) + 1;
+  }
+  // 全部被过滤时退回原始候选：宁可给用户看带警告的结果，也不要一句「没搜到」。
+  const kept = scored.filter((item) => !item.junk);
+  const pool = (kept.length ? kept : scored)
+    .slice()
+    .sort((a, b) => {
+      const diff = b.sim - a.sim;
+      // 相似度差不到 0.1 视为同档，按播放量与接口原顺序决胜，避免细微差别打乱稳定顺序。
+      if (Math.abs(diff) >= 0.1) return diff;
+      return (b.hit.play || 0) - (a.hit.play || 0) || a.order - b.order;
+    });
+  const base = plan.songHint || plan.terms[0] || plan.clean || plan.full;
+  const candidates = pool.slice(0, limit).map((item) => {
+    const level: SongMatchLevel = item.sim >= 0.85 ? 'exact'
+      : item.sim >= 0.6 ? 'suffix'
+        : item.sim >= 0.35 ? 'partial'
+          : 'none';
+    const warnings: string[] = [];
+    if (level === 'partial' || level === 'none') warnings.push('partial');
+    if (item.junk === 'short' || (item.hit.durationSec > 0 && item.hit.durationSec < 60)) warnings.push('short');
+    if (item.junk && item.junk !== 'short') warnings.push('bad-title');
+    return {
+      ...item.hit,
+      score: Math.round(item.sim * 100) / 100,
+      matchLevel: level,
+      warnings: [...new Set(warnings)],
+      artist: artistOf(item.hit.title, base, plan.full),
+    };
+  });
+
+  if (!pool.length) return { candidates, filteredReasons, confident: false, reason: 'no-result' };
+  const top = pool[0]!;
+  const second = pool[1];
+  if (top.sim < 0.35) return { candidates, filteredReasons, confident: false, reason: 'weak-match' };
+  if (top.sim < 0.6) return { candidates, filteredReasons, confident: false, reason: 'partial' };
+  const blocking = (candidates[0]?.warnings ?? []).some((warning) => isBlockingWarning(warning));
+  if (blocking) return { candidates, filteredReasons, confident: false, reason: 'version' };
+  if (second && !second.junk
+    && Math.abs(top.sim - second.sim) < 0.08
+    && renditionKinds(top.hit.title) !== renditionKinds(second.hit.title)) {
+    return { candidates, filteredReasons, confident: false, reason: 'ambiguous' };
+  }
+  return { candidates, filteredReasons, confident: true, reason: 'ok' };
 }
 
 /** 视频信息 + 音频流地址（dash 里码率最高那轨：分离与变声都吃音质，多几 MB 值得）。 */
