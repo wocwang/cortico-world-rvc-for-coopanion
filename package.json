@@ -1,6 +1,6 @@
 {
   "name": "@wocwang/cortico-world-rvc-for-coopanion",
-  "version": "0.4.74",
+  "version": "0.5.31",
   "type": "module",
   "description": "Cortico World for Coopanion: voice conversion with RVC — upload any audio and get it back in the pet's voice, plus a local HTTP endpoint (127.0.0.1:9881) for other plugins",
   "author": "wocwang",
@@ -59,10 +59,12 @@
     "!src/**/__pycache__",
     "!src/**/*.pyc",
     "dist",
+    "docs",
     "prompts",
     "vendor",
     "!vendor/**/__pycache__",
     "!vendor/**/*.pyc",
+    "!vendor/**/numba",
     "README.md",
     "LICENSE",
     "describe.json"
@@ -71,6 +73,7 @@
     "build": "node scripts/build-webui.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
+    "ffmpeg:publish": "tsx scripts/ffmpeg-publish.mts",
     "prepublishOnly": "npm run build && npm test && npm run typecheck"
   },
   "devDependencies": {

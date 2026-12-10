@@ -181,6 +181,116 @@ describe('RuntimeInstall', () => {
     for (const hit of hits) expect(hit.range).toMatch(/^bytes=\d+-\d+$/);
   });
 
+  it('多个独立 URL 按声明顺序拼接，拼完再解压', async () => {
+    const dir = tempDir();
+    const payload = Buffer.alloc(300_000);
+    for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 7) % 251;
+    const zip = zipStore('runtime/python.exe', payload);
+    const cut = Math.floor(zip.length / 3);
+    const parts = [zip.subarray(0, cut), zip.subarray(cut, cut * 2), zip.subarray(cut * 2)];
+    const { base, hits } = await serve({ '/p0': parts[0]!, '/p1': parts[1]!, '/p2': parts[2]! });
+    const job = new RuntimeInstall({
+      root: dir,
+      tier: 'cpu',
+      asset: {
+        file: 'rt.zip',
+        bytes: zip.length,
+        sha256: sha(zip),
+        sources: [[
+          { url: `${base}/p0`, bytes: parts[0]!.length },
+          { url: `${base}/p1`, bytes: parts[1]!.length },
+          { url: `${base}/p2`, bytes: parts[2]!.length },
+        ]],
+      },
+    });
+    expect(await job.ensure()).toBe(true);
+    const target = runtimeDir(dir, 'cpu');
+    expect(readFileSync(join(target, 'runtime', 'python.exe')).equals(payload)).toBe(true);
+    expect(readdirSync(join(dir, 'gpt-sovits', 'e91506f-1', 'cpu')).some((n) => n.endsWith('.part'))).toBe(false);
+    expect(hits.map((h) => h.path)).toEqual(['/p0', '/p1', '/p2']);
+  });
+
+  it('拼接中某一段失败时丢弃整包，回退到下一个来源', async () => {
+    const dir = tempDir();
+    const payload = Buffer.alloc(120_000, 5);
+    const zip = zipStore('runtime/python.exe', payload);
+    const cut = Math.floor(zip.length / 2);
+    const first = zip.subarray(0, cut);
+    const second = zip.subarray(cut);
+    const { base, hits } = await serve({ '/p0': first, '/p1': '404', '/full.zip': zip });
+    const job = new RuntimeInstall({
+      root: dir,
+      tier: 'cpu',
+      asset: {
+        file: 'rt.zip',
+        bytes: zip.length,
+        sha256: sha(zip),
+        sources: [
+          [{ url: `${base}/p0`, bytes: first.length }, { url: `${base}/p1`, bytes: second.length }],
+          `${base}/full.zip`,
+        ],
+      },
+    });
+    expect(await job.ensure()).toBe(true);
+    expect(readFileSync(join(runtimeDir(dir, 'cpu'), 'runtime', 'python.exe')).equals(payload)).toBe(true);
+    expect(hits.some((h) => h.path === '/full.zip')).toBe(true);
+    expect(readdirSync(join(dir, 'gpt-sovits', 'e91506f-1', 'cpu')).some((n) => n.endsWith('.part'))).toBe(false);
+  });
+
+  it('某段实际字节数与声明不符时判整包失败，不留坏归档', async () => {
+    const dir = tempDir();
+    const zip = zipStore('runtime/python.exe', Buffer.alloc(80_000, 2));
+    const cut = Math.floor(zip.length / 2);
+    const first = zip.subarray(0, cut);
+    const second = zip.subarray(cut);
+    const { base, hits } = await serve({ '/p0': first, '/p1': second.subarray(0, 10), '/full.zip': zip });
+    const job = new RuntimeInstall({
+      root: dir,
+      tier: 'cpu',
+      asset: {
+        file: 'rt.zip',
+        bytes: zip.length,
+        sha256: sha(zip),
+        sources: [
+          // p1 声明的是整段长度，服务器只给 10 B：这一段必须判失败，整包回退。
+          [{ url: `${base}/p0`, bytes: first.length }, { url: `${base}/p1`, bytes: second.length }],
+          `${base}/full.zip`,
+        ],
+      },
+    });
+    expect(await job.ensure()).toBe(true);
+    expect(readFileSync(join(runtimeDir(dir, 'cpu'), 'runtime', 'python.exe')).equals(Buffer.alloc(80_000, 2))).toBe(true);
+    expect(hits.some((h) => h.path === '/full.zip')).toBe(true);
+    const partial = join(dir, 'gpt-sovits', 'e91506f-1', 'cpu.partial');
+    expect(existsSync(join(partial, 'rt.zip'))).toBe(false);
+  });
+
+  it('拼接后 SHA-256 不符时整包失败，不留分片与归档', async () => {
+    const dir = tempDir();
+    const zip = zipStore('runtime/python.exe', Buffer.alloc(90_000, 4));
+    const cut = Math.floor(zip.length / 2);
+    const parts = [zip.subarray(0, cut), zip.subarray(cut)];
+    const { base } = await serve({ '/p0': parts[0]!, '/p1': parts[1]! });
+    const job = new RuntimeInstall({
+      root: dir,
+      tier: 'cpu',
+      asset: {
+        file: 'rt.zip',
+        bytes: zip.length,
+        sha256: 'deadbeef',
+        sources: [[
+          { url: `${base}/p0`, bytes: parts[0]!.length },
+          { url: `${base}/p1`, bytes: parts[1]!.length },
+        ]],
+      },
+    });
+    expect(await job.ensure()).toBe(false);
+    expect(job.status().phase).toBe('error');
+    expect(job.status().detail).toContain('SHA-256');
+    expect(existsSync(join(dir, 'gpt-sovits', 'e91506f-1', 'cpu.partial', 'rt.zip'))).toBe(false);
+    expect(readdirSync(join(dir, 'gpt-sovits', 'e91506f-1', 'cpu.partial')).filter((n) => n.endsWith('.part'))).toEqual([]);
+  });
+
   it('服务器不认 Range 时退回单连接整段下，不留分片残骸', async () => {
     const dir = tempDir();
     const zip = zipStore('runtime/python.exe', Buffer.alloc(200_000, 7));

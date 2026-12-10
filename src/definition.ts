@@ -5,8 +5,8 @@ import { runtimesRoot } from 'cortico/paths.ts';
 import type { Language } from 'cortico/core/language.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe } from 'cortico/world.ts';
 import {
-  F0_OPTIONS, FORMAT_OPTIONS, KIND_OPTIONS, OCTAVE_OPTIONS, RVC_DEFAULTS, RVC_ID, TIER_OPTIONS, VOICE_OPTIONS,
-  f0Options, formatOptions, kindOptions, octaveOptions, tierOptions, type RvcConfigSection,
+  F0_OPTIONS, FORMAT_OPTIONS, KIND_OPTIONS, RVC_DEFAULTS, RVC_ID, TIER_OPTIONS, VOICE_OPTIONS,
+  f0Options, formatOptions, kindOptions, tierOptions, type RvcConfigSection,
 } from './config.ts';
 import { RvcWorld } from './world.ts';
 import { RVC_TOOL_DECLS } from './tools.ts';
@@ -16,16 +16,12 @@ import { listVoices } from './voices.ts';
 const DESCRIBE: WorldDescribe = {
   tools: describeTools(RVC_TOOL_DECLS, {
     rvc_sing: {
-      zh: '从翻唱库按歌名或随机点一首，本机外放；精确命中直接播，只有相近版本时先问；默认唱法读配置，明确要另一种时再传 kind。',
-      en: 'Plays a saved song from the local cover library through the speakers — by name or random; exact titles play directly, close versions are confirmed first; the default singing type comes from settings.',
+      zh: '从翻唱库按歌名或随机点一首，本机外放；精确命中直接播，只有相近版本时先问；默认唱法读配置，明确要另一种时再传 kind。网上搜歌时单 P 超长视频直接跳过并报条数；多 P 合集先返回分 P 列表，带 p 或 cid 再调一次只下载选中的那一 P。',
+      en: 'Plays a saved song from the local cover library through the speakers — by name or random; exact titles play directly, close versions are confirmed first; the default singing type comes from settings. When searching online, overlong single videos are skipped and counted, while a multi-part collection returns its part list first; call again with p or cid to download just the chosen part.',
     },
     rvc_find: {
       zh: '按关键词在翻唱库里找歌，空关键词列出全部；找到后把准确标题交给 rvc_sing。',
       en: 'Search the saved cover library by keywords; an empty query lists everything. Pass an exact title to rvc_sing.',
-    },
-    rvc_status: {
-      zh: '查看当前是在播放、在后台准备，还是空闲。',
-      en: 'Report whether a song is playing, a cover is being prepared, or the singer is idle.',
     },
     rvc_stop: {
       zh: '停止当前播放，并取消还在后台准备的翻唱。',
@@ -35,16 +31,24 @@ const DESCRIBE: WorldDescribe = {
       zh: '启动本机 RVC 引擎并等到就绪；冷启动可能要几十秒。',
       en: 'Start the local RVC engine and wait until ready; a cold start can take tens of seconds.',
     },
+    rvc_convert: {
+      zh: '把一段现成录音换成桌宠音色；mode=voice 保留说话内容（默认），mode=cover 对本地歌曲做完整翻唱，分离后自动检测伴奏，无伴奏时只输出人声；kind 只在 cover 模式生效（清唱 / 带伴奏）。file 可给文件或目录，目录会列出最近的音频；返回保存路径、大概用时与实际走的路径，回复像人话。',
+      en: 'Converts one existing recording into the pet voice; mode=voice (default) keeps the speech, while mode=cover makes a full cover of a local song, detects the backing track after separation and skips mixing when there is none; kind only applies to cover mode (clean or with backing track). file may be a file or a folder that is listed; returns the saved path, roughly how long it took and the path actually taken, in plain language.',
+    },
     rvc_volume: {
       zh: '调整或读取播放音量 0–100；正在播放的歌会立即按新音量在原位置重开。',
       en: 'Set or read playback volume 0-100; a playing song restarts at the same position with the new volume.',
+    },
+    rvc_status: {
+      zh: '查看是在播放、在后台准备、空闲，还是最近一次自动生成失败在哪一步、可能原因与下一步。',
+      en: 'Report whether a song is playing, a cover is being prepared, the singer is idle, or why the last automatic cover failed and what to do next.',
     },
   }),
   events: [{
     type: 'rvc.playback',
     description: {
-      zh: '播放状态变化：后台翻唱做好开始播放、自然播完、被停止或启动失败。',
-      en: 'Playback status changes: a background cover starts playing, a song finishes, playback is stopped, or it fails to start.',
+      zh: '播放状态变化：后台翻唱开始播放、自然播完、被停止，或自动生成 / 播放失败（含失败阶段与下一步）。',
+      en: 'Playback status changes: a background cover starts playing, a song finishes, playback is stopped, or automatic generation/playback fails (with the failed stage and next step).',
     },
     trigger: 'debounce',
     tags: ['snapshot'],
@@ -84,7 +88,6 @@ export const RVC: WorldDefinition<RvcConfigSection> = {
     if (kind === FORMAT_OPTIONS) return formatOptions(language);
     if (kind === VOICE_OPTIONS) return voiceOptions(language);
     if (kind === F0_OPTIONS) return f0Options(language);
-    if (kind === OCTAVE_OPTIONS) return octaveOptions(language);
     return [];
   },
   // ctx.cfg 是 `worlds.rvc` 的活引用：http 开关、参数改了现读即生效

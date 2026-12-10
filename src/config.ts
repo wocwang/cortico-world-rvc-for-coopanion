@@ -15,8 +15,11 @@ export type RvcFormat = 'wav' | 'mp3';
 /** 音高跟踪器：rmvpe 与训练标签同源；sw2 用 SwiftF0 打底再叠 pm 八度守卫。 */
 export type RvcF0Method = 'rmvpe' | 'sw2';
 
-/** 八度一致性对齐：auto 只在检测到整段八度误判时按 1 秒窗投票拉回；off 不做。 */
-export type RvcOctaveAlign = 'off' | 'auto';
+/**
+ * 长音频三态：整段一次进模型 / 固定 20 秒切片 / 按能量静音点切片。
+ * 三态互斥，不再有「chunk=false 时 silenceChunk 静默失效」的隐式关系。
+ */
+export type RvcChunkMode = 'full' | 'fixed' | 'silence';
 
 /** config.json 的 `worlds.rvc` 段。 */
 export interface RvcConfigSection {
@@ -68,7 +71,7 @@ export interface RvcConfigSection {
   codeDir: string;
   /**
    * 模型资产目录（`hubert_base/`、`rmvpe/`）。空为插件数据目录下的 `assets`。
-   * 资产约 587 MB，首次使用在面板里安装（断点续传、SHA-256 校验），不随包分发。
+   * 资产约 370 MB，首次使用在面板里安装（断点续传、SHA-256 校验），不随包分发。
    */
   assetsDir: string;
   /**
@@ -77,7 +80,7 @@ export interface RvcConfigSection {
    */
   pythonPath: string;
   /**
-   * 借用 base 解释器与 ffmpeg 的 gpt-sovits 运行时目录（含 `runtime/python.exe`）。
+   * 借用 base 解释器的 gpt-sovits 运行时目录（含 `runtime/python.exe`）；里面的 ffmpeg 也会被复用。
    * 空为在 `<部署根>/runtimes/gpt-sovits/` 下自动挑一个可用版本。
    */
   runtimeDir: string;
@@ -89,7 +92,7 @@ export interface RvcConfigSection {
   pitch: number;
   /** 索引率（检索特征掺入比例），0..1；该音色没有 `.index` 时忽略。 */
   indexRate: number;
-  /** 保护清辅音，0..0.5。 */
+  /** 保护清辅音，0..1；越高越保留原清辅音，1 为无音高帧完全使用原特征。 */
   protect: number;
   /** 静音门：把「本来没人声」的段压成数字静音，去掉分离残留被放大后的嘶声；默认开。 */
   silenceGate: boolean;
@@ -97,12 +100,37 @@ export interface RvcConfigSection {
   breathGuard: boolean;
   /** 高音幻觉保护：输出音高明显高于干声的帧换回干声（模型凭空唱出高八度噪声）；默认开。 */
   highGuard: boolean;
-  /** 高音补救：整段掉八度时降到音域内重唱，再保共振峰升回去；默认开。 */
+  /** 高音补救：整段掉八度时降到音域内重唱，再保共振峰升回去；默认关。 */
   highRescue: boolean;
-  /** 音高跟踪器：默认 rmvpe；sw2 需要自己选。改完要重启引擎。 */
+  /**
+   * 自动定调：按每个音色的沙哑度表，在 −12..+19 半音里选平均最不沙的调。
+   * 与手动变调显式互斥：打开时面板禁用变调输入并显示实际选定的调。
+   */
+  autoKey: boolean;
+  /**
+   * 拆主唱：分离后再把 vocals 拆成 lead / back，只把 lead 送进 RVC；
+   * 默认关，关闭时流程与旧版完全一致。
+   */
+  splitLead: boolean;
+  /**
+   * 去混响：在拆主唱 / rescue 之后、写 stems/vocals.wav 与进 RVC 之前对 lead 去混响；
+   * splitLead 关闭时对整条 vocals 生效，清唱模式同样适用。默认关。
+   */
+  dereverb: boolean;
+  /**
+   * 长音频三态，默认按静音切。旧版的 `chunk`（请求级）与 `silenceChunk`（全局）
+   * 由 `effectiveChunkMode` / `resolveChunkMode` 合并迁移，见下面的辅助函数。
+   */
+  chunkMode?: RvcChunkMode;
+  /**
+   * 旧版全局开关：静音点分片。仅用于迁移旧配置，不再出现在设置页，也不再单独生效。
+   * @deprecated 用 `chunkMode`。
+   */
+  silenceChunk?: boolean;
+  /** 八度修复：只升不降地修掉被和声拉低八度的 f0，并交给注入；默认关，只在拆主唱时有意义。 */
+  f0OctaveFix: boolean;
+  /** 音高跟踪器：默认 rmvpe；sw2 需要自己选。按每次请求下发，改完即时生效。 */
   f0Method: RvcF0Method;
-  /** 八度一致性对齐：默认 auto；改完要重启引擎。 */
-  octaveAlign: RvcOctaveAlign;
   /** 对其他插件开放本机 HTTP 接口：只监听 127.0.0.1。 */
   httpApi: boolean;
   /** HTTP 接口端口；默认 9881。改端口要重挂扩展（重启 World）才生效。 */
@@ -113,7 +141,7 @@ export interface RvcConfigSection {
 
 export const PITCH_MIN = -24;
 export const PITCH_MAX = 24;
-export const PROTECT_MAX = 0.5;
+export const PROTECT_MAX = 1;
 export const DEFAULT_PORT = 9881;
 export const VOLUME_MIN = 0;
 export const VOLUME_MAX = 100;
@@ -153,6 +181,44 @@ export function idleDelayMs(minutes: unknown): number {
   return Number.isFinite(value) && value > 0 ? Math.round(value * 60_000) : 0;
 }
 
+/** 三态切片 → worker 的两个布尔量；整段时显式关掉静音分片，不再有隐式失效。 */
+export function chunkToggles(mode: RvcChunkMode): { chunk: boolean; silenceChunk: boolean } {
+  return {
+    chunk: mode !== 'full',
+    silenceChunk: mode === 'silence',
+  };
+}
+
+function isChunkMode(value: unknown): value is RvcChunkMode {
+  return value === 'full' || value === 'fixed' || value === 'silence';
+}
+
+/**
+ * 配置里的有效三态。旧配置只有 `silenceChunk`：开 → 按静音切，关 → 固定 20 秒；
+ * 两者都没有时用新默认「按静音切」。写下 `chunkMode` 后以它为准。
+ */
+export function effectiveChunkMode(cfg: { chunkMode?: unknown; silenceChunk?: unknown }): RvcChunkMode {
+  if (isChunkMode(cfg.chunkMode)) return cfg.chunkMode;
+  if (cfg.silenceChunk !== undefined) return cfg.silenceChunk === true ? 'silence' : 'fixed';
+  return 'silence';
+}
+
+/**
+ * 旧持久化值迁移：`chunk` 来自会话/请求的布尔值，`silenceChunk` 来自旧全局开关。
+ * 映射表：true+true → silence；true+关 → fixed；false → full。
+ * 已经有 `chunkMode` 时直接用。
+ */
+export function resolveChunkMode(
+  mode: unknown,
+  chunk?: unknown,
+  silenceChunk?: unknown,
+): RvcChunkMode {
+  if (isChunkMode(mode)) return mode;
+  if (chunk === false) return 'full';
+  if (chunk === true) return silenceChunk === true ? 'silence' : 'fixed';
+  return 'silence';
+}
+
 export const RVC_DEFAULTS: RvcConfigSection = {
   enabled: false,
   autoStart: true,
@@ -189,10 +255,15 @@ export const RVC_DEFAULTS: RvcConfigSection = {
   silenceGate: true,
   breathGuard: true,
   highGuard: true,
-  highRescue: true,
-  // 跟踪器默认与训练侧标签同源；八度对齐默认 auto（只在真的整段错八度时才动手）。
+  highRescue: false,
+  autoKey: false,
+  splitLead: false,
+  dereverb: false,
+  // chunkMode 不写进默认值：旧配置要能靠残留的 silenceChunk 迁移；缺省由 effectiveChunkMode 返回「按静音切」。
+  // 八度修复默认关：只在拆主唱开启时才有意义。
+  f0OctaveFix: false,
+  // 跟踪器默认与训练侧标签同源。
   f0Method: 'rmvpe',
-  octaveAlign: 'auto',
   httpApi: true,
   httpPort: DEFAULT_PORT,
   httpToken: '',
@@ -209,13 +280,14 @@ export const FORMAT_OPTIONS = `${RVC_ID}:format`;
 export const VOICE_OPTIONS = `${RVC_ID}:voice`;
 /** 音高跟踪器下拉：rmvpe / sw2。 */
 export const F0_OPTIONS = `${RVC_ID}:f0method`;
-/** 八度对齐下拉：auto / off。 */
-export const OCTAVE_OPTIONS = `${RVC_ID}:octave`;
 
 const TEXT = {
   zh: {
     title: 'RVC 变声',
-    groupConvert: { title: '变声参数', description: '推理档、默认音色与静音门/气声保护/高音保护三个开关。变调、索引率、保护清辅音在面板里按每次设置；面板初始值、9881 接口与桌宠点歌共用同一份默认值——首次取配置文件里的 pitch / indexRate / protect，之后沿用上一次成功跑过的参数（出厂值 0 / 0.3 / 0.33）。' },
+    groupConvert: { title: '变声参数', description: '推理档、默认音色与静音门。自动定调、拆主唱、去混响，以及输出保护（气声保护 / 高音幻觉保护）与高音修复（八度修复 / 高音补救）都在翻唱页「高级参数」里按每次请求设置，配置值只作为请求没带时的缺省回落；音高跟踪器在「高级选项」。变调、索引率、保护清辅音在面板里按每次设置；面板初始值、9881 接口与桌宠点歌共用同一份默认值——首次取配置文件里的 pitch / indexRate / protect，之后沿用上一次成功跑过的参数（出厂值 0 / 0.3 / 0.33）。' },
+    groupProtect: { title: '输出保护', description: '两个保护都只把异常帧换回原干声，正常演唱段不动；默认都开。合并成一并集 mask 后，先分别判断气声与高音幻觉，再统一换回干声。' },
+    groupPitchFix: { title: '高音修复', description: '八度修复与高音补救都默认关，只在拆主唱开启、确实存在第二个声部时才有明确收益。高音幻觉保护不属于这里，在「输出保护」里。' },
+    groupAdvanced: { title: '高级选项', description: '音高跟踪器。按每次转换/翻唱即时生效，改完无需重启引擎。' },
     groupDefaults: { title: '点歌与翻唱默认值', description: '桌宠点歌、面板翻唱和两个勾选项的初始值；只影响没明确指定的情况，面板里仍可逐次改。' },
     groupService: { title: '运行与接口', description: '推理代码、派生 venv 与音色目录，以及给其他插件用的本机 HTTP 接口。' },
     autoStart: { title: '随软件自动启动', description: '开启后 Coopanion 启动时就预热 RVC 引擎（约 0.7 GB 显存 / 2.5 GB 内存）；关闭后启动时不预热，但桌宠点歌、面板生成和 9881 请求仍会按需拉起。手动点「停止引擎」后不会被自动拉起。' },
@@ -234,7 +306,6 @@ const TEXT = {
     sessionDays: { title: '会话保留天数', description: '超过这么多天的翻唱会话会被清理；0 表示不按时间清理（仍受容量上限约束）。' },
     sessionMaxGb: { title: '会话容量上限（GB）', description: 'sessions 总占用超过这个值时，从最久未用的会话开始删；0 表示不限。只影响 sessions，不动 out。' },
     libraryMaxGb: { title: '翻唱库容量上限（GB）', description: '翻唱库总占用超过这个值时，面板只提示「容量已超」，仍照常保存，不拒绝也不自动删除；0 表示不限。' },
-    highSeparator: { title: '高质量人声分离', description: '改用 Mel-Band RoFormer（MIT，约 871 MB）。首次开启时才下载；实测 2 分 20 秒的歌约 25 秒（比默认档更快），峰值显存约 2.1 GB；需要 CUDA 且剩余显存 ≥ 3 GB，否则自动回退默认档并提示。' },
     tier: { title: '推理档', description: '自动：检测到 NVIDIA 显卡就用显卡档，否则 CPU 档。显卡档的派生 venv 基于 CUDA 运行时，变声快很多（约 0.6–0.8 GB 显存）；CPU 档约 1–2 GB 内存。改档后在面板点「重启引擎」生效，切档会自动重建 venv。' },
     tierAuto: '自动',
     tierCuda: '显卡（NVIDIA）',
@@ -242,17 +313,20 @@ const TEXT = {
     voice: { title: '默认音色', description: '从音色目录里的 .pth 下拉选择；选「自动（第一个）」或留空时用目录里第一个。导入新音色后重新打开配置即可看到。同名 .index 有则自动带上。' },
     pitch: { title: '变调（半音）', description: '0 为原调；男声转女声一般 +12 左右。' },
     indexRate: { title: '索引率', description: '0..1，越高越贴近音色、但可能带出素材口音；该音色没有 .index 时忽略。' },
-    protect: { title: '保护清辅音', description: '0..0.5，防止换声后齿音、吸气声被抹掉。' },
-    breathGuard: { title: '气声保护（轻声不被改成低音）', description: '遇到气声、轻声、只有气息没有音高的帧，模型会自己「编」出一段低频嗡鸣，听起来像被压低喉咙唱出来。开启后这些帧换回原干声，正常演唱段不动。实测整曲约 4.5% 帧、正常段 0%。改完要重启引擎才生效；也可用 RVC_BREATH_GUARD=0 临时关闭。' },
-    highGuard: { title: '高音幻觉保护（凭空多出的高音）', description: '干声里本来没有高音内容时，模型偶尔会自己「唱」出一个高八度的音（1300–1600 Hz 的窄带噪声），听起来像突然尖叫或整句移调。开启后，凡是输出音高比干声（按当前变调折算）高出 5 个半音以上、且本身超过 800 Hz 的帧，换回原干声；正常高音不动。改完要重启引擎才生效；也可用 RVC_HIGH_GUARD=0 临时关闭。' },
-    highRescue: { title: '高音补救（整段掉八度时）', description: '模型在超出自己音域的乐句上会整段掉八度或者跑到别的音上。开启后，每次转换完先检查高音段（≥800 Hz）的音高是否对得上干声：错音超过 15% 就自动降 3 个半音重唱一遍，再用 ffmpeg rubberband（formant=preserved）升回去；只有确实变好才替换，否则保留原输出。补救出来的人声气声会重一点，但音高是对的。改完要重启引擎才生效；需要 ffmpeg 带 rubberband，也可用 RVC_HIGH_RESCUE=0 关闭。' },
-    f0Method: { title: '音高跟踪器', description: 'rmvpe 与训练标签同源、最稳；sw2 用 SwiftF0 打底再叠一层 parselmouth 八度守卫，缺基频、气声、高音段更不容易整段掉八度，代价是很小的额外耗时。默认 rmvpe。改完要重启引擎才生效；也可用 RVC_F0_METHOD=sw2 临时切换。' },
-    octaveAlign: { title: '八度一致性对齐', description: '分离器把基频削掉（或气声段没有基频）时，整段人声会被判低八度，听起来像突然变男声。自动模式按 1 秒窗对有声帧做八度投票，只在「相当比例的帧会被移动一个八度」时才动手，真实的高音大跳不会被抹平；关闭则不做。默认自动。改完要重启引擎才生效。' },
-  silenceGate: { title: '静音门（去掉嘶声）', description: '按原干声的包络，把本来没人声的段（前奏、间奏、尾音）压成数字静音。RVC 会把分离残留放大 20 dB 以上，听起来就是沙沙声；关掉则原样输出。改完要重启引擎才生效。' },
+    protect: { title: '保护清辅音', description: '保护强度 0–100%，越高越保留原清辅音：无音高帧（齿音、吸气声、气声）越接近原干声。100% 等于这些帧完全用原特征，听感接近不变声；0% 完全不保护。默认 33%。注意迁移：旧版 0.33 因内部 f0 插值实际从未生效，本版会真正开始保护，默认输出在清辅音/气声帧会变；旧版 ≥0.5 也等于关闭，升级后会真正保护；旧版 0–0.33 是越小保护越强，升级后按新语义反向。' },
+    breathGuard: { title: '气声保护（轻声不被改成低音）', description: '遇到气声、轻声、只有气息没有音高的帧，模型会自己「编」出一段低频嗡鸣，听起来像被压低喉咙唱出来。开启后这些帧换回原干声，正常演唱段不动。实测整曲约 4.5% 帧、正常段 0%。保存后下一次转换即生效，无需重启引擎；RVC_BREATH_GUARD=0 仅作为请求没带时的兜底。' },
+    highGuard: { title: '高音幻觉保护（凭空多出的高音）', description: '干声里本来没有高音内容时，模型偶尔会自己「唱」出一个高八度的音（1300–1600 Hz 的窄带噪声），听起来像突然尖叫或整句移调。开启后，凡是输出音高比干声（按当前变调折算）高出 5 个半音以上、且本身超过 800 Hz 的帧，换回原干声；正常高音不动。保存后下一次转换即生效，无需重启引擎；RVC_HIGH_GUARD=0 仅作为请求没带时的兜底。' },
+    highRescue: { title: '高音补救（整段掉八度时）', description: '模型在超出自己音域的乐句上会整段掉八度或者跑到别的音上。开启后，每次转换完先检查高音段（≥800 Hz）的音高是否对得上干声：错音超过 15% 就自动降 3 个半音重唱一遍，再用 ffmpeg rubberband（formant=preserved）升回去；只有确实变好才替换，否则保留原输出。代价：整轨替换，可能接近双倍耗时，气声会变重。默认关，配合拆主唱使用才划算；需要 ffmpeg 带 rubberband，RVC_HIGH_RESCUE=0 仅作为请求没带时的兜底。' },
+    autoKey: { title: '自动定调（按沙哑度）', description: '用当前音色的沙哑度表，在 −12..+19 个半音里试整首移调，去掉最高、最低各 5% 的极端音后取平均沙哑度最低的调；差不到 0.01 的算一样好，选离原调最近的。与手动变调显式互斥：打开时面板禁用变调输入，并显示这次实际选定的调；关掉后完全沿用面板变调。选中后伴奏按最近方向跟着移（±6 内，差整八度仍在调上）。默认关。可以用 scripts/hoarse.mts 把本机音色测好并缓存；没有表的音色用内置大肥鱼表兜底并在结果里注明。保存后下一次翻唱即生效，无需重启引擎。' },
+    splitLead: { title: '拆主唱（lead / 和声）', description: '在人声分离之后再用 BS-RoFormer karaoke 权重把 vocals 拆成主唱 lead 与和声 back：只把 lead 送进 RVC，back 不经过模型、原样回混。首次开启后第一次翻唱才下载约 195 MB 权重（anvuew/karaoke_bs_roformer，GPL-3.0，不随包分发）。默认关闭；关闭时流程与旧版完全一致，不加载模型、不增加耗时。需要 CUDA 且剩余显存 ≥ 2 GB，失败会自动回退整轨人声并提示。' },
+    dereverb: { title: '去混响（房间声/回声）', description: '在拆主唱与 rescue 之后、写 stems/vocals.wav 与送进 RVC 之前，用 BS-RoFormer dereverb 权重对人声去混响；拆主唱关闭时对整条人声生效，清唱模式同样适用。首次开启后第一次翻唱才按需下载约 195 MB 权重（来自 ModelScope 镜像 pymss-project/pymss-models，不随包分发）。默认关，关闭时不下载、不加载、不计算，流程与旧版完全一致。需要 CUDA 且剩余显存 ≥ 2 GB，权重缺失/显存不足/推理异常会自动跳过去混响继续出成品，并在结果里说明原因。保存后下一次翻唱即生效，无需重启引擎。' },
+    silenceGate: { title: '静音门（去掉非人声段的嘶声）', description: '按原干声的包络，把本来没人声的段（前奏、间奏、尾音）压成数字静音。RVC 会把分离残留放大 20 dB 以上，听起来就是沙沙声；关掉则原样输出。保存后下一次转换即生效，无需重启引擎。' },
+    f0OctaveFix: { title: '八度修复（只升不降）', description: '人声里几个人差一个八度一起唱时，RMVPE 可能被拉到低八度。开启后按 dsh-singinglab 的四条规则（窗口内跳变、重复段 DTW 对照、短时掉八度、边界防拆断）生成只升不降的 f0 修复曲线，再交给 f0 注入使用；不会降八度。只在拆主唱开启、确实存在第二个声部时才有意义：单声部素材上它可能把本来正确的主唱误升八度。默认关。保存后下一次转换即生效，无需重启引擎；RVC_F0_OCTAVE_FIX=1 仅作为请求没带时的兜底。' },
+    f0Method: { title: '音高跟踪器', description: 'rmvpe 与训练标签同源，真实人声最稳；sw2 用 SwiftF0 打底，适合纯音、器乐、口哨、弱谐波高音等素材，真实高音人声可能向上翻八度。默认 rmvpe。保存后下一次转换即生效，无需重启引擎；RVC_F0_METHOD=sw2 仅作为请求没带时的兜底。' },
     codeDir: { title: '推理代码目录', description: 'RVC 源码目录；留空用扩展包自带的 vendor/rvc（只含代码，不含权重）。' },
-    assetsDir: { title: '模型资产目录', description: 'hubert_base 与 rmvpe 所在目录；留空为插件数据目录下的 assets。约 587 MB，首次使用在面板里安装，不随包分发。' },
+    assetsDir: { title: '模型资产目录', description: 'hubert_base 与 rmvpe 所在目录；留空为插件数据目录下的 assets。约 370 MB，首次使用在面板里安装，不随包分发。' },
     pythonPath: { title: '派生 venv 的 python.exe', description: '留空为插件数据目录下的 venv\\Scripts\\python.exe。派生 venv 以 gpt-sovits 运行时为 base，不复制整套运行时。' },
-    runtimeDir: { title: 'gpt-sovits 运行时目录', description: '派生 venv 的 base，也借它的 ffmpeg；留空自动挑部署里最新的一个。' },
+    runtimeDir: { title: 'gpt-sovits 运行时目录', description: '派生 venv 的 base；其 runtime 目录里的 ffmpeg 会优先复用，留空自动挑部署里最新的一个。' },
     voicesDir: { title: '音色目录', description: '放 .pth 与同名 .index；留空为插件数据目录下的 voices。' },
     httpApi: { title: '开放本机变声接口', description: '给其他插件用：POST /convert 上传音频，拿回变声后的音频。只监听 127.0.0.1。' },
     httpPort: { title: '接口端口', description: '默认 9881；与别的程序冲突时换一个。' },
@@ -260,7 +334,10 @@ const TEXT = {
   },
   en: {
     title: 'RVC Voice Changer',
-    groupConvert: { title: 'Conversion', description: 'Inference tier, default voice and the three post-processing switches (silence gate, breath guard, high guard). Pitch, index rate and protect are set per upload in the Voice change panel; when left alone, the panel initial values, the HTTP API and pet song requests share one set of defaults — the config values first, then the parameters of the last successful run (factory values 0 / 0.3 / 0.33).' },
+    groupConvert: { title: 'Conversion', description: 'Inference tier, default voice and silence gate. Auto key, lead splitting, dereverb, output protection (breath guard / high-note hallucination guard) and high-note repair (octave fix / high-note rescue) are set per request under Advanced parameters on the cover page; the config values are only the fallback when a request does not carry them. The pitch tracker is under Advanced options. Pitch, index rate and protect are set per upload in the Voice change panel; when left alone, the panel initial values, the HTTP API and pet song requests share one set of defaults — the config values first, then the parameters of the last successful run (factory values 0 / 0.3 / 0.33).' },
+    groupProtect: { title: 'Output protection', description: 'Both guards only replace abnormal frames with the dry vocal; normal singing is untouched. On by default. They are combined into one union mask: breath and high-note hallucination are evaluated separately, then replaced with the dry vocal together.' },
+    groupPitchFix: { title: 'High-note repair', description: 'Octave fix and high-note rescue are off by default and only pay off when lead splitting is on and a second voice really exists. The high-note hallucination guard is not here; it lives under Output protection.' },
+    groupAdvanced: { title: 'Advanced options', description: 'Pitch tracker. These settings apply to each conversion/cover immediately and need no engine restart.' },
     groupDefaults: { title: 'Singing defaults', description: 'Starting values for pet song requests, panel covers and the two checkboxes; they only apply when nothing is specified and can still be changed per run.' },
     groupService: { title: 'Runtime and API', description: 'Inference code, derived venv, voices folder, and the loopback HTTP endpoint for other plugins.' },
     autoStart: { title: 'Warm up on launch', description: 'When on, the RVC engine is warmed up when Coopanion launches (about 0.7 GB VRAM / 2.5 GB RAM). When off, it is not warmed up, but pet song requests, panel generations and 9881 requests still start it on demand. A manual Stop engine is never overridden.' },
@@ -279,7 +356,6 @@ const TEXT = {
     sessionDays: { title: 'Session retention (days)', description: 'Cover sessions older than this are cleaned up; 0 disables the age rule (the size cap still applies).' },
     sessionMaxGb: { title: 'Session size cap (GB)', description: 'When sessions exceed this size, the least recently used ones are removed first; 0 means no cap. Only sessions is touched, never out.' },
     libraryMaxGb: { title: 'Cover library size cap (GB)', description: 'When the cover library exceeds this size, the panel only shows an "over capacity" hint and still saves. Nothing is rejected or deleted; 0 means no cap.' },
-    highSeparator: { title: 'High-quality separation', description: 'Uses Mel-Band RoFormer (MIT, about 871 MB). Downloaded only when first enabled; measured about 25 s for a 2:20 song (faster than the default tier) with a 2.1 GB VRAM peak. Needs CUDA with at least 3 GB free, otherwise the cover falls back to the default tier with a note.' },
     tier: { title: 'Inference tier', description: 'Auto uses the GPU tier when an NVIDIA GPU is detected, otherwise CPU. The GPU tier builds the derived venv on the CUDA runtime and is much faster (about 0.6–0.8 GB VRAM); the CPU tier uses about 1–2 GB RAM. After changing this, click Restart engine — switching tiers rebuilds the venv automatically.' },
     tierAuto: 'Auto',
     tierCuda: 'GPU (NVIDIA)',
@@ -287,17 +363,20 @@ const TEXT = {
     voice: { title: 'Default voice', description: 'Pick a .pth from the voices folder; "Auto (first)" or empty uses the first one. Reopen settings after importing a voice to see it. A matching .index is picked up automatically.' },
     pitch: { title: 'Pitch (semitones)', description: '0 keeps the original key; a male voice to female is usually around +12.' },
     indexRate: { title: 'Index rate', description: '0..1; higher sticks closer to the voice but may leak the source accent. Ignored when the voice has no .index.' },
-    protect: { title: 'Protect voiceless consonants', description: '0..0.5; keeps sibilants and breaths from being smeared by the conversion.' },
-    breathGuard: { title: 'Breath guard (whispers stay whispers)', description: 'On breathy or whispered frames with no clear pitch the model invents a low buzz, which sounds like being sung down an octave. With this on, those frames are replaced by the original dry vocal; normal singing is untouched (about 4.5% of frames in a full song, 0% in sung parts). Takes effect after the engine restarts; RVC_BREATH_GUARD=0 disables it.' },
-    highGuard: { title: 'High-note hallucination guard', description: 'When the dry vocal has no high content, the model sometimes sings an octave above it (a narrow 1300-1600 Hz noise band), which sounds like a sudden squeal or a shifted phrase. With this on, frames whose output pitch is more than 5 semitones above the dry pitch (after the current pitch shift) and above 800 Hz are replaced by the original dry vocal; real high notes are untouched. Takes effect after the engine restarts; RVC_HIGH_GUARD=0 disables it.' },
-    highRescue: { title: 'High-note rescue (whole-pass octave drop)', description: 'On phrases above its range the model sometimes drops a whole octave or lands on another note. When this is on, every conversion is checked against the dry vocal: if more than 15% of the high frames (>=800 Hz) have the wrong pitch, the take is re-sung 3 semitones lower and shifted back up with ffmpeg rubberband (formant=preserved). The replacement is kept only if it is measurably better. The rescued voice is breathier but in tune. Takes effect after the engine restarts; needs an ffmpeg build with rubberband, and RVC_HIGH_RESCUE=0 disables it.' },
-    f0Method: { title: 'Pitch tracker', description: 'rmvpe matches the training labels and is the steadiest; sw2 runs SwiftF0 as the base and adds a parselmouth octave guard, so missing-fundamental, breathy and high passages are less likely to drop a whole octave, at a small extra cost. Default rmvpe. Takes effect after the engine restarts; RVC_F0_METHOD=sw2 switches it temporarily.' },
-    octaveAlign: { title: 'Octave consistency alignment', description: 'When the separator removes the fundamental (or a breathy passage has none), the whole phrase is tracked an octave low and sounds like a sudden male voice. Auto mode votes per 1-second window over voiced frames and only acts when a substantial share of frames would move by an octave, so real octave jumps in the singing are left alone; off disables it. Default auto. Takes effect after the engine restarts.' },
-  silenceGate: { title: 'Silence gate (removes hiss)', description: 'Uses the source envelope to zero out stretches where nobody is singing (intro, interludes, tails). RVC lifts separation residue by 20+ dB, which is heard as hiss; turn it off to keep the raw output. Takes effect after the engine restarts.' },
+    protect: { title: 'Protect voiceless consonants', description: 'Protection strength 0-100%. Higher keeps more of the original voiceless consonants: unvoiced frames (sibilants, breaths, whispers) stay closer to the dry vocal. 100% uses the original features entirely for those frames and sounds close to no conversion; 0% means no protection. Default 33%. Migration: on older versions 0.33 never actually took effect because f0 was interpolated before the protect blend; this version now protects for real, so the default output changes on voiceless/breath frames. Old values at 0.5 or above were also effectively off and will now protect; old values below 0.33 meant stronger protection (smaller = stronger) and are reversed under the new scale.' },
+    breathGuard: { title: 'Breath guard (whispers stay whispers)', description: 'On breathy or whispered frames with no clear pitch the model invents a low buzz, which sounds like being sung down an octave. With this on, those frames are replaced by the original dry vocal; normal singing is untouched (about 4.5% of frames in a full song, 0% in sung parts). Applies to the next conversion immediately, with no engine restart; RVC_BREATH_GUARD=0 is only the fallback when the request does not carry it.' },
+    highGuard: { title: 'High-note hallucination guard', description: 'When the dry vocal has no high content, the model sometimes sings an octave above it (a narrow 1300-1600 Hz noise band), which sounds like a sudden squeal or a shifted phrase. With this on, frames whose output pitch is more than 5 semitones above the dry pitch (after the current pitch shift) and above 800 Hz are replaced by the original dry vocal; real high notes are untouched. Applies to the next conversion immediately, with no engine restart; RVC_HIGH_GUARD=0 is only the fallback when the request does not carry it.' },
+    highRescue: { title: 'High-note rescue (whole-pass octave drop)', description: 'On phrases above its range the model sometimes drops a whole octave or lands on another note. When this is on, every conversion is checked against the dry vocal: if more than 15% of the high frames (>=800 Hz) have the wrong pitch, the take is re-sung 3 semitones lower and shifted back up with ffmpeg rubberband (formant=preserved). The replacement is kept only if it is measurably better. Cost: it replaces the whole track, can take close to twice as long, and the voice becomes breathier. Off by default; it is mainly worth it together with lead splitting. Needs an ffmpeg build with rubberband; RVC_HIGH_RESCUE=0 is only the fallback when the request does not carry it.' },
+    autoKey: { title: 'Auto key (by hoarseness)', description: 'Uses the current voice\'s hoarseness table to try every whole-song shift from -12 to +19 semitones, drops the top and bottom 5% of notes, and picks the key with the lowest average hoarseness; scores within 0.01 count as tied, and the closest key to the original wins. It is explicitly mutually exclusive with manual pitch: when on, the panel disables the pitch input and shows the key actually chosen; when off, the panel pitch is used unchanged. The backing track then moves by the nearest direction (+/-6 semitones, octave-equivalent). Off by default. Use scripts/hoarse.mts to measure and cache the local voices; voices without a table use the built-in DaFeiyu table with a note in the result. Applies to the next cover immediately, with no engine restart.' },
+    splitLead: { title: 'Split lead / backing vocals', description: 'After vocal separation, a BS-RoFormer karaoke model splits vocals into lead and back: only lead goes through RVC, while back is mixed back untouched. About 195 MB of weights (anvuew/karaoke_bs_roformer, GPL-3.0, not shipped with the package) are downloaded on the first cover after enabling. Off by default; when off the pipeline is identical to the old version, with no model load and no extra time. Needs CUDA with at least 2 GB free; on failure it falls back to the whole vocal track with a note.' },
+    dereverb: { title: 'Dereverb (room / echo)', description: 'After lead splitting and rescue, before stems/vocals.wav is written and the lead enters RVC, remove reverb with a BS-RoFormer dereverb model; when lead splitting is off it applies to the whole vocal, and clean-vocal mode works the same. The first cover after enabling downloads about 195 MB from the ModelScope mirror pymss-project/pymss-models (not shipped). Off by default: nothing is downloaded, loaded or computed and the flow is identical to the old version. Needs CUDA with at least 2 GB free VRAM; a missing weight, low VRAM or inference failure skips dereverb and still produces the cover, with the reason in the result. Applies to the next cover immediately, with no engine restart.' },
+    silenceGate: { title: 'Silence gate (remove hiss from non-vocal parts)', description: 'Uses the source envelope to zero out stretches where nobody is singing (intro, interludes, tails). RVC lifts separation residue by 20+ dB, which is heard as hiss; turn it off to keep the raw output. Applies to the next conversion immediately, with no engine restart.' },
+    f0OctaveFix: { title: 'Octave fix (raise only)', description: 'When several voices an octave apart sing together, RMVPE can be pulled an octave low. With this on, the four rules from dsh-singinglab (in-window jumps, repeated-pass DTW comparison, short octave drops, boundary break guard) build a raise-only f0 plan and feed it to f0 injection; it never lowers an octave. It only makes sense when lead splitting is on and a second voice really exists: on single-voice material it can wrongly push the real lead up an octave. Off by default. Applies to the next conversion immediately, with no engine restart; RVC_F0_OCTAVE_FIX=1 is only the fallback when the request does not carry it.' },
+    f0Method: { title: 'Pitch tracker', description: 'rmvpe matches the training labels and is the steadiest on real singing; sw2 (SwiftF0 base) suits pure tones, instruments, whistles and weak-harmonic high notes, but may jump an octave up on real high vocals. Default rmvpe. Applies to the next conversion immediately, with no engine restart; RVC_F0_METHOD=sw2 is only the fallback when the request does not carry it.' },
     codeDir: { title: 'Inference code folder', description: 'RVC source folder; empty uses the bundled vendor/rvc (code only, no weights).' },
-    assetsDir: { title: 'Model assets folder', description: 'Where hubert_base and rmvpe live; empty uses assets under the plugin data folder. About 587 MB, installed from the panel on first use; not shipped in the package.' },
+    assetsDir: { title: 'Model assets folder', description: 'Where hubert_base and rmvpe live; empty uses assets under the plugin data folder. About 370 MB, installed from the panel on first use; not shipped in the package.' },
     pythonPath: { title: 'Derived venv python.exe', description: 'Empty uses venv\\Scripts\\python.exe under the plugin data folder. The venv is based on the gpt-sovits runtime instead of copying it.' },
-    runtimeDir: { title: 'gpt-sovits runtime folder', description: 'Base of the derived venv and the source of ffmpeg; empty picks the newest one in the deployment.' },
+    runtimeDir: { title: 'gpt-sovits runtime folder', description: 'Base of the derived venv; an ffmpeg found in its runtime folder is reused first. Empty picks the newest one in the deployment.' },
     voicesDir: { title: 'Voices folder', description: 'Holds .pth files and matching .index files; empty uses voices under the plugin data folder.' },
     httpApi: { title: 'Serve the local conversion API', description: 'For other plugins: POST /convert with audio and get converted audio back. Loopback only.' },
     httpPort: { title: 'API port', description: 'Defaults to 9881; change it if something else uses that port.' },
@@ -320,11 +399,18 @@ export function configGroups(language: Language): ConfigGroup[] {
           [`${K}.tier`]: { type: 'string', title: t.tier.title, description: t.tier.description, 'x-options': TIER_OPTIONS, 'x-hot': true },
           [`${K}.voice`]: { type: 'string', title: t.voice.title, description: t.voice.description, 'x-options': VOICE_OPTIONS, 'x-hot': true },
           [`${K}.silenceGate`]: { type: 'boolean', title: t.silenceGate.title, description: t.silenceGate.description, 'x-hot': true },
-          [`${K}.breathGuard`]: { type: 'boolean', title: t.breathGuard.title, description: t.breathGuard.description, 'x-hot': true },
-          [`${K}.highGuard`]: { type: 'boolean', title: t.highGuard.title, description: t.highGuard.description, 'x-hot': true },
-          [`${K}.highRescue`]: { type: 'boolean', title: t.highRescue.title, description: t.highRescue.description, 'x-hot': true },
+        },
+      },
+    },
+    {
+      id: `${owner}:advanced`,
+      owner,
+      schema: {
+        type: 'object',
+        title: t.groupAdvanced.title,
+        description: t.groupAdvanced.description,
+        properties: {
           [`${K}.f0Method`]: { type: 'string', title: t.f0Method.title, description: t.f0Method.description, 'x-options': F0_OPTIONS, 'x-hot': true },
-          [`${K}.octaveAlign`]: { type: 'string', title: t.octaveAlign.title, description: t.octaveAlign.description, 'x-options': OCTAVE_OPTIONS, 'x-hot': true },
         },
       },
     },
@@ -361,7 +447,6 @@ export function configGroups(language: Language): ConfigGroup[] {
           [`${K}.sessionDays`]: { type: 'number', title: t.sessionDays.title, description: t.sessionDays.description, minimum: 0, maximum: 365, multipleOf: 1, 'x-hot': true },
           [`${K}.sessionMaxGb`]: { type: 'number', title: t.sessionMaxGb.title, description: t.sessionMaxGb.description, minimum: 0, maximum: 1000, multipleOf: 1, 'x-hot': true },
           [`${K}.libraryMaxGb`]: { type: 'number', title: t.libraryMaxGb.title, description: t.libraryMaxGb.description, minimum: 0, maximum: 1000, multipleOf: 1, 'x-hot': true },
-          [`${K}.highSeparator`]: { type: 'boolean', title: t.highSeparator.title, description: t.highSeparator.description, 'x-hot': true },
           [`${K}.codeDir`]: { type: 'string', title: t.codeDir.title, description: t.codeDir.description, 'x-path': { kind: 'directory' }, 'x-hot': true },
           [`${K}.assetsDir`]: { type: 'string', title: t.assetsDir.title, description: t.assetsDir.description, 'x-path': { kind: 'directory' }, 'x-hot': true },
           [`${K}.pythonPath`]: { type: 'string', title: t.pythonPath.title, description: t.pythonPath.description, 'x-path': { kind: 'file', extensions: ['.exe'] }, 'x-hot': true },
@@ -411,11 +496,4 @@ export function f0Options(language: Language): Array<{ value: RvcF0Method; label
   return language === 'zh'
     ? [{ value: 'rmvpe', label: 'RMVPE（默认，与训练标签同源）' }, { value: 'sw2', label: 'sw2（SwiftF0 + pm 守卫，高音更稳）' }]
     : [{ value: 'rmvpe', label: 'RMVPE (default, same as training labels)' }, { value: 'sw2', label: 'sw2 (SwiftF0 + pm guard, steadier on high notes)' }];
-}
-
-/** 八度一致性对齐下拉的选项。 */
-export function octaveOptions(language: Language): Array<{ value: RvcOctaveAlign; label: string }> {
-  return language === 'zh'
-    ? [{ value: 'auto', label: '自动（推荐）' }, { value: 'off', label: '关闭' }]
-    : [{ value: 'auto', label: 'Auto (recommended)' }, { value: 'off', label: 'Off' }];
 }

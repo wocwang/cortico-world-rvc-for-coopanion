@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import type { Logger } from 'cortico/core/types.ts';
 import { clampVolume } from './config.ts';
+import { resolveFfmpegBins } from './ffmpeg.ts';
 import { parseWav, type WavInfo } from './wav.ts';
 
 const STREAM_NAME = 'cortico-world-rvc';
@@ -48,10 +49,12 @@ export interface SongPlayer {
 }
 
 export interface PlayerOptions {
-  /** ffmpeg 可执行文件；默认走 PATH（worker 解 mp3 用的也是它）。 */
+  /** ffmpeg 可执行文件；显式给了就优先，否则从 `ffmpegDirs` 或 PATH 解析。 */
   ffmpeg?: string;
-  /** ffplay 可执行文件；默认走 PATH，与 ffmpeg 通常在同一目录。 */
+  /** ffplay 可执行文件；显式给了就优先，否则从 `ffmpegDirs` 或 PATH 解析。 */
   ffplay?: string;
+  /** 先找这些目录里的三件套（自装目录、共享运行时 runtime），找不到再回退 PATH。 */
+  ffmpegDirs?: readonly string[];
   /** 单测注入；默认 node:child_process.spawn。 */
   spawn?: SpawnLike;
   /** 启动观察窗口；默认 250 ms。 */
@@ -112,6 +115,15 @@ export class FfplayPlayer implements SongPlayer {
     private readonly log: Logger,
     private readonly opts: PlayerOptions = {},
   ) {}
+
+  /** 每次播放现解析：一键安装把 ffmpeg 装进运行时目录后，不用重建播放器。 */
+  private bins(): { ffmpeg: string; ffplay: string } {
+    const resolved = resolveFfmpegBins(this.opts.ffmpegDirs ?? []);
+    return {
+      ffmpeg: this.opts.ffmpeg ?? resolved.ffmpeg,
+      ffplay: this.opts.ffplay ?? resolved.ffplay,
+    };
+  }
 
   stop(): void {
     this.generation += 1;
@@ -195,7 +207,7 @@ export class FfplayPlayer implements SongPlayer {
       tempDir = mkdtempSync(join(tmpdir(), 'rvc-play-'));
       playPath = join(tempDir, 'song.wav');
       try {
-        await convertToWav(path, playPath, this.opts.ffmpeg ?? 'ffmpeg');
+        await convertToWav(path, playPath, this.bins().ffmpeg);
       } catch (err) {
         removeTemp(tempDir);
         throw err;
@@ -273,7 +285,7 @@ export class FfplayPlayer implements SongPlayer {
   /** 调起 ffplay 并等它确认启动；坏文件 / 没声卡会在观察窗口内直接报错。 */
   private start(file: string, stderr: { text: string }, offsetSec = 0): Promise<ChildProcess> {
     const spawnFn: SpawnLike = this.opts.spawn ?? (spawn as SpawnLike);
-    const bin = this.opts.ffplay ?? 'ffplay';
+    const bin = this.bins().ffplay;
     const args = [
       '-hide_banner', '-loglevel', 'error', '-nodisp', '-autoexit',
       '-volume', String(this.volume),

@@ -4,3 +4,4 @@ scratch/
 *.log
 *.tgz
 __pycache__/
+vendor/rvc/numba/

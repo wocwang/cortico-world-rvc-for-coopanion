@@ -262,6 +262,7 @@ class VC:
         resample_sr,
         rms_mix_rate,
         protect,
+        f0_curve=None,
     ):
         if input_audio_path is None:
             return inference_status("单次推理", "等待输入", i18n("请上传音频文件")), None
@@ -304,6 +305,7 @@ class VC:
                 rms_mix_rate,
                 self.version,
                 protect,
+                f0_curve,
             )
             if self.tgt_sr != resample_sr >= 16000:
                 tgt_sr = resample_sr

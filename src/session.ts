@@ -8,6 +8,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { resolveChunkMode, type RvcChunkMode } from './config.ts';
 
 export const SESSION_VERSION = 1;
 /** `<yyyyMMdd-HHmmss>-<4hex>`；也用于挡住 `../` 之类的路径穿越。 */
@@ -24,6 +25,10 @@ export interface SessionMix {
   peakScale: number;
   /** 这次成品是否带伴奏；旧会话没有该字段，按有 BGM 处理。 */
   withBgm?: boolean;
+  /** 拆主唱时 back 的线性回混比例；旧会话或未拆主唱时没有。 */
+  backGain?: number;
+  /** 首次翻唱实际用的去混响强度（dry/wet 的 wet 比例）；旧会话或没去混响时没有。 */
+  dereverbStrength?: number;
 }
 
 export interface SessionOutput {
@@ -69,10 +74,22 @@ export interface RefineSegment {
   muted?: boolean;
   /** 段落首次重做前的原始音频（相对会话目录）；还原用。 */
   backup?: string;
+  /** `range` 记录是否已按备份还原；旧会话没有该字段，按未还原处理。 */
+  reverted?: boolean;
+  /** 最近一次还原的时间；仅 `range` 记录使用。 */
+  revertedAt?: string;
 }
 
 /** 默认段落粒度；与 worker 的 20 秒切片对齐，段落边界正好落在交叉淡化接缝上。 */
 export const SEGMENT_SECONDS = 20;
+
+/** 会话的长音频三态；旧会话只有 `chunk`，按 chunk + 旧全局 `silenceChunk` 迁移。 */
+export function sessionChunkMode(
+  defaults: { chunkMode?: unknown; chunk?: unknown },
+  silenceChunk?: unknown,
+): RvcChunkMode {
+  return resolveChunkMode(defaults.chunkMode, defaults.chunk, silenceChunk);
+}
 
 /** 按 20 秒网格切出默认段落；尾巴不足 1 秒并进上一段，免得出现看不见的碎片。 */
 export function defaultSegments(
@@ -118,13 +135,17 @@ export interface RefineSession {
     file?: string;
     bytes?: number;
   };
-  stems: { vocals: string; inst: string };
+  /** `back` 只在拆主唱开启时存在（和声分轨，相对会话目录）。 */
+  stems: { vocals: string; inst: string; back?: string };
   converted: {
     path: string;
     sampleRate: number;
     channels: number;
-    defaults: { pitch: number; indexRate: number; protect: number; chunk: boolean };
+    /** `chunkMode` 是三态；旧会话只有布尔 `chunk`，读取时经 `sessionChunkMode` 迁移。 */
+    defaults: { pitch: number; indexRate: number; protect: number; chunkMode?: RvcChunkMode; chunk?: boolean };
   };
+  /** 自动定调这次实际移动的半音数；伴奏/和声也按 backingShift 存在同一调上。 */
+  autoKey?: { key: number; backingShift: number };
   /** 选区重跑记录；P2 起承载段落参数与静音状态。 */
   segments: RefineSegment[];
   mix: SessionMix;

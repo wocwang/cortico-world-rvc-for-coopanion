@@ -3,11 +3,16 @@
  * 增益/淡入淡出/格式只影响混音。改了又改回去不算改动。
  */
 
+import type { RvcChunkMode } from '../config.ts';
+
 export interface CoverParams {
   pitch: number;
   indexRate: number;
   protect: number;
-  chunk: boolean;
+  /** 长音频三态：整段 / 固定 20 秒 / 按静音切。 */
+  chunkMode: RvcChunkMode;
+  /** 自动定调与手动变调显式互斥；切换要重跑变声。 */
+  autoKey?: boolean;
   voice: string;
   vocalGainDb: number;
   instGainDb: number;
@@ -16,6 +21,18 @@ export interface CoverParams {
   format: string;
   /** 是否有 BGM；不传按 true。 */
   withBgm?: boolean;
+  /** 和声回混比例；只在拆主唱时有意义。 */
+  backGain?: number;
+  /** 去混响强度；在 vocals.wav 之前处理，重混不会改变它。 */
+  dereverbStrength?: number;
+  /** 输出保护：气声保护；省略按默认开。 */
+  breathGuard?: boolean;
+  /** 输出保护：高音幻觉保护；省略按默认开。 */
+  highGuard?: boolean;
+  /** 高音修复：八度修复；省略按默认关。 */
+  f0OctaveFix?: boolean;
+  /** 高音修复：高音补救；省略按默认关。 */
+  highRescue?: boolean;
 }
 
 export interface CoverDirty {
@@ -31,10 +48,16 @@ const same = (a: number, b: number): boolean => Math.abs(a - b) < 1e-6;
 export function coverDirty(current: CoverParams, applied: CoverParams): CoverDirty {
   return {
     inference:
-      current.pitch !== applied.pitch ||
+      // 自动定调时数字输入被禁用，面板里的 pitch 不参与比较；只看自动/手动是否切换。
+      (current.autoKey !== true && current.pitch !== applied.pitch) ||
       !same(current.indexRate, applied.indexRate) ||
       !same(current.protect, applied.protect) ||
-      current.chunk !== applied.chunk ||
+      current.chunkMode !== applied.chunkMode ||
+      (current.autoKey === true) !== (applied.autoKey === true) ||
+      (current.breathGuard !== false) !== (applied.breathGuard !== false) ||
+      (current.highGuard !== false) !== (applied.highGuard !== false) ||
+      (current.highRescue === true) !== (applied.highRescue === true) ||
+      (current.f0OctaveFix === true) !== (applied.f0OctaveFix === true) ||
       current.voice !== applied.voice,
     mix:
       !same(current.vocalGainDb, applied.vocalGainDb) ||
@@ -42,7 +65,8 @@ export function coverDirty(current: CoverParams, applied: CoverParams): CoverDir
       !same(current.fadeInSec, applied.fadeInSec) ||
       !same(current.fadeOutSec, applied.fadeOutSec) ||
       current.format !== applied.format ||
-      (current.withBgm !== false) !== (applied.withBgm !== false),
+      (current.withBgm !== false) !== (applied.withBgm !== false) ||
+      !same(current.backGain ?? 0.4, applied.backGain ?? 0.4),
   };
 }
 

@@ -27,11 +27,21 @@ const GH_OWN = `https://github.com/Phantivia/cortico-world-gpt-sovits-for-coopan
 const CUDA_FILE = `gpt-sovits-${RUNTIME_VERSION}-win-x64-cu128.zip`;
 const CPU_FILE = `gpt-sovits-${RUNTIME_VERSION}-win-x64-cpu.zip`;
 
+/** 一段独立 URL 的资产分片：按声明顺序下载、追加进同一个归档。 */
+export interface RuntimeSegment {
+  url: string;
+  /** 这一段自身的字节数，下载完逐段核对。 */
+  bytes: number;
+}
+
+/** 一个来源：单个 URL，或若干独立 URL 顺序拼接（用于上游把大文件切成多个 Release 资产）。 */
+export type RuntimeSource = string | readonly RuntimeSegment[];
+
 export interface RuntimeAsset {
   file: string;
   bytes: number;
   sha256: string;
-  sources: readonly string[];
+  sources: readonly RuntimeSource[];
   /** 解压后大约占多少字节（实测 CPU 档 2.06 GB、显卡档 10.5 GB），磁盘预检用。 */
   extractBytes?: number;
   /** 分片数；不填按 64 MB 一片。测试注入小文件时用，省得造几十 MB 的样例。 */
@@ -39,9 +49,9 @@ export interface RuntimeAsset {
 }
 
 /**
- * 显卡档只有魔搭放整包（GitHub 单附件 2 GiB 上限，4.14 GB 放不下），所以给魔搭的
- * 两个端点：`resolve` 与 `repo` 下载接口（302 到 CDN，实测 206 与总长一致）。
- * 这解决的是路由/接口单点，**provider 级单点仍在**；真要异地备份得把 zip 传到别的仓库。
+ * 显卡档魔搭放整包（两个端点：`resolve` 与 `repo` 下载接口，302 到 CDN，实测 206 与总长一致），
+ * GitHub 因单附件 2 GiB 上限把同一个 zip 切成三片。魔搭两个端点解决的是路由/接口单点；
+ * 三片拼接是第二个提供方，魔搭整体不可用时还能装上。
  * CPU 档两处都有。
  */
 export const RUNTIME_ASSETS: Readonly<Record<'cuda' | 'cpu', RuntimeAsset>> = {
@@ -53,6 +63,11 @@ export const RUNTIME_ASSETS: Readonly<Record<'cuda' | 'cpu', RuntimeAsset>> = {
     sources: [
       `${MS_OWN}/runtime/${CUDA_FILE}`,
       `${MS_API}?Revision=master&FilePath=runtime/${CUDA_FILE}`,
+      [
+        { url: `${GH_OWN}/${CUDA_FILE}.part0`, bytes: 1992294400 },
+        { url: `${GH_OWN}/${CUDA_FILE}.part1`, bytes: 1992294400 },
+        { url: `${GH_OWN}/${CUDA_FILE}.part2`, bytes: 156143264 },
+      ],
     ],
   },
   cpu: {
@@ -208,20 +223,38 @@ function segmentPlan(total: number, archive: string, segments?: number): Segment
 }
 
 /** 分片依次拼成归档，拼完一片就删一片（磁盘最多多占一片，不再需要整包副本）。 */
-async function joinSegments(archive: string, plan: Segment[]): Promise<void> {
+async function joinFiles(archive: string, files: readonly string[]): Promise<void> {
   const out = createWriteStream(archive, { flags: 'w' });
   try {
-    for (const part of plan) {
-      for await (const chunk of createReadStream(part.file)) {
+    for (const file of files) {
+      for await (const chunk of createReadStream(file)) {
         if (!out.write(chunk as Buffer)) await once(out, 'drain');
       }
-      rmSync(part.file, { force: true });
+      rmSync(file, { force: true });
     }
   } finally {
     await new Promise<void>((done, fail) => {
       out.once('error', fail);
       out.end(() => done());
     });
+  }
+}
+
+const joinSegments = (archive: string, plan: Segment[]): Promise<void> => joinFiles(archive, plan.map((part) => part.file));
+
+/** 多资产来源的分片文件名；与单 URL 的 `<归档>.<序号>.part` 区分开，免得续传时互相污染。 */
+const segmentedPart = (archive: string, index: number): string => `${archive}.seg${index}.part`;
+
+/** 清掉单 URL 分段下载留下的 `<归档>.<序号>.part`（切到多资产来源时它们已经没用了）。 */
+function clearRangeParts(archive: string): void {
+  const dir = dirname(archive);
+  const prefix = `${basename(archive)}.`;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith(prefix) && /^\d+\.part$/.test(name.slice(prefix.length))) rmSync(join(dir, name), { force: true });
+    }
+  } catch {
+    /* 目录不在了就算了 */
   }
 }
 
@@ -309,6 +342,65 @@ async function downloadAuto(
   }
   const existing = Math.min(sizeOf(archive), total);
   await pull({ url, dest: archive, existing, onBytes: progress, signal });
+}
+
+/**
+ * 多资产拼接：把每一段独立 URL 按声明顺序下到自己的 `.seg<i>.part`，逐段核对声明字节数，
+ * 全齐后拼成一个归档，再交给上层做总字节与 SHA-256 校验。
+ *
+ * 续传与清理边界：网络中断会保留当前段的分片，下一次从断点继续；某段下完但大小与声明不符，
+ * 只删该段并判整个来源失败（其它段留着重试时跳过）；拼接或整体校验失败由上层删掉归档。
+ */
+async function downloadConcatenated(
+  source: readonly RuntimeSegment[],
+  archive: string,
+  total: number,
+  progress: (bytes: number) => void,
+  signal: AbortSignal,
+  onPhase?: (text: string) => void,
+): Promise<void> {
+  const declared = source.reduce((n, seg) => n + seg.bytes, 0);
+  if (declared !== total) throw new VerifyError(`分片声明总计 ${declared} B，应为 ${total} B`);
+  // 单 URL 来源留下的半截归档不能当成分片来拼；本来源自己的 `.seg*.part` 保留，供续传。
+  if (sizeOf(archive) > 0) rmSync(archive, { force: true });
+  clearRangeParts(archive);
+  let done = 0;
+  for (const [index, seg] of source.entries()) {
+    const part = segmentedPart(archive, index);
+    let existing = sizeOf(part);
+    if (existing > seg.bytes) { rmSync(part, { force: true }); existing = 0; }
+    if (existing < seg.bytes) {
+      await pull({ url: seg.url, dest: part, existing, onBytes: (n) => progress(done + n), signal });
+    }
+    const size = sizeOf(part);
+    if (size !== seg.bytes) {
+      rmSync(part, { force: true });
+      throw new VerifyError(`第 ${index + 1}/${source.length} 段 ${size} B，应为 ${seg.bytes} B`);
+    }
+    done += seg.bytes;
+    progress(done);
+  }
+  onPhase?.('正在拼接归档');
+  await joinFiles(archive, source.map((_seg, index) => segmentedPart(archive, index)));
+  progress(total);
+  clearSegments(archive);
+  onPhase?.('');
+}
+
+/** 来源展示名：单 URL 用 host；多资产标注段数并带第一段 host，不把签名地址原样吐出来。 */
+function sourceLabel(source: RuntimeSource): string {
+  if (typeof source === 'string') return new URL(source).host;
+  const first = source[0]?.url;
+  return first ? `${new URL(first).host}（${source.length} 段拼接）` : '空的分片来源';
+}
+
+/** 某个来源已经在盘上的字节数（含单 URL 的 `.partial`/分段与多资产的分片）。 */
+function sourceBytes(archive: string, source: RuntimeSource, total: number, segments?: number): number {
+  if (typeof source === 'string') {
+    const plan = segmentPlan(total, archive, segments);
+    return plan.reduce((n, part) => n + Math.min(sizeOf(part.file), part.end - part.start), 0);
+  }
+  return source.reduce((n, seg, index) => n + Math.min(sizeOf(segmentedPart(archive, index)), seg.bytes), 0);
 }
 
 /** 剩余空间；拿不到就返回 null：宁可继续，也不因为探测失败拦住用户。 */
@@ -406,12 +498,11 @@ export class RuntimeInstall {
     return this.running;
   }
 
-  /** 归档与分片已经落在盘上的字节数（不含解压出来的东西）。 */
+  /** 归档与各来源分片已经落在盘上的字节数（不含解压出来的东西），取最大的那个来源。 */
   private diskBytes(archive: string): number {
     const whole = Math.min(sizeOf(archive), this.asset.bytes);
-    if (whole > 0) return whole;
-    const plan = segmentPlan(this.asset.bytes, archive, this.asset.segments);
-    return plan.reduce((n, part) => n + Math.min(sizeOf(part.file), part.end - part.start), 0);
+    const parts = Math.max(0, ...this.asset.sources.map((source) => sourceBytes(archive, source, this.asset.bytes, this.asset.segments)));
+    return Math.min(this.asset.bytes, Math.max(whole, parts));
   }
 
   private async work(signal: AbortSignal): Promise<void> {
@@ -427,29 +518,57 @@ export class RuntimeInstall {
     if (sizeOf(archive) > this.asset.bytes) rmSync(archive, { force: true });
     assertFreeSpace(partial, this.asset);
     const errors: string[] = [];
-    let ok = false;
-    for (const url of this.asset.sources) {
+    const sources = [...this.asset.sources];
+    const attemptSource = async (source: RuntimeSource): Promise<boolean> => {
+      const label = sourceLabel(source);
       for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
         try {
           this.st.detail = attempt > 1 ? `${this.asset.file}（第 ${attempt} 次重试）` : this.asset.file;
           this.st.done = this.diskBytes(archive);
-          await downloadAuto(url, archive, this.asset.bytes, this.asset.segments, (n) => { this.st.done = n; }, signal, (text) => {
-            this.st.detail = text || this.asset.file;
-          });
+          const onPhase = (text: string): void => { this.st.detail = text || this.asset.file; };
+          const onBytes = (n: number): void => { this.st.done = n; };
+          if (typeof source === 'string') {
+            await downloadAuto(source, archive, this.asset.bytes, this.asset.segments, onBytes, signal, onPhase);
+          } else {
+            await downloadConcatenated(source, archive, this.asset.bytes, onBytes, signal, onPhase);
+          }
           if (statSync(archive).size !== this.asset.bytes) throw new VerifyError(`大小 ${statSync(archive).size}，应为 ${this.asset.bytes}`);
           if (await sha256File(archive) !== this.asset.sha256) {
             rmSync(archive, { force: true });
             throw new VerifyError('SHA-256 不符');
           }
-          ok = true;
-          break;
+          return true;
         } catch (err) {
           if (signal.aborted) throw err;
-          if (err instanceof VerifyError) rmSync(archive, { force: true });
-          errors.push(`${new URL(url).host}${attempt > 1 ? `（第 ${attempt} 次）` : ''}：${describe(err)}`);
+          if (err instanceof VerifyError) {
+            rmSync(archive, { force: true });
+            clearSegments(archive);
+          }
+          errors.push(`${label}${attempt > 1 ? `（第 ${attempt} 次）` : ''}：${describe(err)}`);
         }
       }
-      if (ok) break;
+      return false;
+    };
+    let ok = false;
+    let index = 0;
+    let end = sources.length;
+    let retriedPrior = false;
+    while (index < end) {
+      const source = sources[index]!;
+      if (await attemptSource(source)) { ok = true; break; }
+      if (typeof source !== 'string') {
+        // 多资产来源整包失败：分片全部作废；前面还有来源就回退再试一轮（如魔搭整包源），
+        // 这一轮只试前面的来源，不再重复试已经失败的多资产来源。
+        rmSync(archive, { force: true });
+        clearSegments(archive);
+        if (!retriedPrior && index > 0) {
+          retriedPrior = true;
+          end = index;
+          index = 0;
+          continue;
+        }
+      }
+      index += 1;
     }
     if (!ok) throw new Error(`共享运行时下载失败：${errors.slice(-6).join('；') || '没有下载来源'}`);
     this.st.detail = '正在解压';

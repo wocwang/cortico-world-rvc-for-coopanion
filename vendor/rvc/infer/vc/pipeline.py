@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from scipy import signal
 
 from infer.hubert import extract_hubert_features
+from infer.vc.f0_edit import merge_edit_override
 from tools.cuda_graph import cuda_graph_enabled, run_cuda_graph
 
 bh, ah = signal.butter(N=5, Wn=48, btype="high", fs=16000)
@@ -34,11 +35,73 @@ def _env_float(name, default):
         return float(default)
 
 
+# 保护清辅音的出厂默认值。新参数 0..1 是「保护强度」，越高越保留原特征；
+# 旧实现的 protect 实际是「无音高帧的模型特征占比」，0.33 为默认、>=0.5 直接跳过保护。
+PROTECT_DEFAULT = 0.33
+
+
+def _protect_converted_weight(protect):
+    """把 0..1 的保护强度映射成无音高帧的模型特征占比。
+
+    以旧默认 0.33 为锚点做分段线性映射，保证：
+      0.0  -> 1.0  完全不保护（等于旧版 0.5 的「跳过」）
+      0.33 -> 0.33 与旧代码的混合权重一致（模型 33% / 原特征 67%；
+                    旧版因 f0 插值从未真正执行到这里，实际输出仍会变）
+      1.0  -> 0.0  无音高帧完全用原特征
+    区间内单调：保护值越高，模型特征占比越低，保留的原清辅音越多。
+    """
+    value = float(protect)
+    if not np.isfinite(value):
+        value = PROTECT_DEFAULT
+    value = min(1.0, max(0.0, value))
+    # 端点与默认点直接返回常量，避免浮点误差破坏逐样本回归。
+    if value == PROTECT_DEFAULT:
+        return PROTECT_DEFAULT
+    if value <= 0.0:
+        return 1.0
+    if value >= 1.0:
+        return 0.0
+    if value < PROTECT_DEFAULT:
+        # 0 -> 1，0.33 -> 0.33
+        return PROTECT_DEFAULT + (1.0 - PROTECT_DEFAULT) * (
+            (PROTECT_DEFAULT - value) / PROTECT_DEFAULT
+        )
+    return PROTECT_DEFAULT * ((1.0 - value) / (1.0 - PROTECT_DEFAULT))
+
+
+def _align_protect_mask(uv, n):
+    """把清音掩码对齐到当前帧数；短了补 False，长了截断。"""
+    mask = np.asarray(uv, dtype=bool).reshape(-1)
+    if mask.size < n:
+        return np.pad(mask, (0, n - mask.size), constant_values=False)
+    return mask[:n]
+
+
 HY2_MIN_PM_HZ = _env_float("RVC_HY2_MIN_PM_HZ", 600.0)  # pm 低于此频率一律不采信
 HY2_RATIO_LO = _env_float("RVC_HY2_RATIO_LO", 1.22)  # pm/rmvpe 下界，约 3.5 半音
 HY2_RATIO_HI = _env_float("RVC_HY2_RATIO_HI", 2.4)  # 上界，略高于一个八度
+# sw2 反向守卫：SwiftF0 的真实失败方向是往上翻一个八度，此时 pm/swift ≈ 0.5。
+# 真倍频帧实测落在 0.45–0.55（中位 0.4944），取 0.4–0.6 留余量；
+# pm/swift < 0.30 是 pm 自己掉了八度（不是一个八度关系），天然落在窗口外。
+HY2_RATIO_REV_LO = 0.4
+HY2_RATIO_REV_HI = 0.6
 HY2_MEDIAN = int(_env_float("RVC_HY2_MEDIAN", 5))  # 有声区中值滤波窗（帧，10 ms/帧）
 HOP_SWIFT = 256  # SwiftF0 帧移（16 kHz / 256 = 16 ms）
+
+
+def _sw2_use_pm(f0_p, f0_s):
+    """sw2 的 pm 采信掩码：正反两个八度方向都用 pm 纠正。
+
+    正向（pm 比 swift 高 1.22–2.4 倍）沿用 hy2 的掉八度修复；
+    反向（pm/swift 0.4–0.6）修 SwiftF0 向上翻一个八度。两个方向都要求 pm >= 600 Hz：
+    放开下限后，低音区大量正常的 pm/swift≈0.5 帧会被误改到低八度（实测改错 216 帧）。
+    """
+    f0_p = np.asarray(f0_p, dtype=np.float64)
+    f0_s = np.asarray(f0_s, dtype=np.float64)
+    ratio = np.divide(f0_p, np.maximum(f0_s, 1e-9))
+    forward = (ratio >= HY2_RATIO_LO) & (ratio <= HY2_RATIO_HI)
+    reverse = (ratio >= HY2_RATIO_REV_LO) & (ratio <= HY2_RATIO_REV_HI)
+    return (f0_p > 0) & (f0_s > 0) & (f0_p >= HY2_MIN_PM_HZ) & (forward | reverse)
 
 
 def _cep_blend(f0, f0_c, strength, min_strength=4.0, stab=0.10):
@@ -67,62 +130,29 @@ def _cep_blend(f0, f0_c, strength, min_strength=4.0, stab=0.10):
 
 
 def _median_filter_voiced(f0, win):
-    """对有声帧做 log 域中值滤波，清音位置保持不变；win<=1 时原样返回。"""
+    """对有声帧做 log 域中值滤波，清音位置保持不变；win<=1 时原样返回。
+
+    向量化实现（与逐帧循环逐值一致）：NaN 表示清音，中位数只取有限值；
+    整窗都是清音时输出 0。排序后取中间两个有限值求平均，奇偶窗与 np.median 相同。
+    """
     if win <= 1 or f0.size == 0:
         return f0
     half = win // 2
     pad = np.concatenate([np.zeros(half), f0, np.zeros(half)])
     log = np.where(pad > 0, np.log2(np.maximum(pad, 1e-9)), np.nan)
-    out = np.zeros_like(f0)
-    for i in range(f0.size):
-        window = log[i : i + win]
-        voiced = window[np.isfinite(window)]
-        out[i] = 2 ** np.median(voiced) if voiced.size else 0.0
+    windows = np.lib.stride_tricks.sliding_window_view(log, win)[: f0.size]
+    finite = np.isfinite(windows)
+    counts = finite.sum(axis=1)
+    filled = np.where(finite, windows, np.inf)
+    filled.sort(axis=1)
+    out = np.zeros(f0.size, dtype=f0.dtype)
+    has = np.nonzero(counts > 0)[0]
+    if has.size:
+        k = counts[has]
+        lo = filled[has, (k - 1) // 2]
+        hi = filled[has, k // 2]
+        out[has] = 2.0 ** ((lo + hi) * 0.5)
     return out
-
-
-
-def _octave_align(f0, win=100, hop=25, max_shift=1, min_voiced_ratio=0.5):
-    """八度一致性：每 win 帧（10 ms/帧）按有声帧的 log2 中位投票，把帧对齐到窗口主八度。"""
-    f0 = np.asarray(f0, dtype=np.float64)
-    if f0.size == 0:
-        return f0
-    out = f0.copy()
-    for s in range(0, f0.size, hop):
-        seg = f0[s:s + win]
-        v = seg[seg > 0]
-        if v.size < max(8, int(win * min_voiced_ratio)):
-            continue
-        med = float(np.median(np.log2(v)))
-        # 真实的大跳（例如假声跳进）会让同一窗口里两个八度类都占相当比例；
-        # 这种情况下不强行对齐，避免把真跳唱成平音。
-        classes = np.rint(np.log2(v) - med)
-        if float(np.mean(np.abs(classes) >= 0.5)) > 0.25:
-            continue
-        idx = np.arange(s, min(s + win, f0.size))
-        x = f0[idx]
-        m = x > 0
-        if not m.any():
-            continue
-        lg = np.log2(x[m])
-        shift = np.clip(np.rint(med - lg), -max_shift, max_shift)
-        out[idx[m]] = 2 ** (lg + shift)
-    return out
-
-
-def _despike(f0, jump=0.45):
-    """去掉与左右邻域中位相差超过 jump 个八度的孤立毛刺。"""
-    f0 = np.asarray(f0, dtype=np.float64).copy()
-    for i in range(2, f0.size - 2):
-        if f0[i] <= 0:
-            continue
-        nb = [f0[j] for j in (i - 2, i - 1, i + 1, i + 2) if f0[j] > 0]
-        if len(nb) < 3:
-            continue
-        med = float(np.median(np.log2(nb)))
-        if abs(np.log2(f0[i]) - med) > jump:
-            f0[i] = 2 ** med
-    return f0
 
 
 def _frame_db(x, p_len, sr, hop=160, win=1024):
@@ -278,8 +308,13 @@ class Pipeline(object):
         p_len,
         f0_up_key,
         f0_method,
+        f0_override=None,
     ):
-        if f0_method not in ("pm", "rmvpe", "fcpe", "hy2", "swift", "sw2"):
+        # 无音高帧掩码：必须在下面的插值之前留下，否则 protect 永远看不到清辅音帧。
+        self._last_unvoiced = None
+        self._last_f0_forced = 0
+        self._last_f0_forced_plan_mask = None
+        if f0_method not in ("pm", "rmvpe", "fcpe", "hy2", "swift", "sw2", "none"):
             raise ValueError(f"Unsupported F0 method: {f0_method}")
         time_step = self.window / self.sr * 1000
         f0_min = 50
@@ -287,10 +322,15 @@ class Pipeline(object):
         f0_bin = max(16, int(getattr(self, "f0_bin", 256) or 256))
         f0_mel_min = 1127 * np.log(1 + f0_min / 700)
         f0_mel_max = 1127 * np.log(1 + f0_max / 700)
-        if f0_method in ("swift", "sw2"):
-            # SwiftF0 打底（公开基准里精度最高、八度错最少）；sw2 再叠加 pm 八度守卫：
-            # 只有 pm 为 swift 的 1.22~2.4 倍且 >= 600 Hz 时才采用 pm，
-            # 最后对有声区做 5 帧（50 ms）中值滤波去单帧毛刺。
+        if f0_method == "none":
+            # 「沿用现有曲线」：一个检测器都不跑，只用传入曲线。
+            if f0_override is None:
+                raise ValueError("f0Method=none 需要传入 f0Curve（沿用现有曲线）")
+            f0 = np.zeros(int(p_len), dtype=np.float64)
+        elif f0_method in ("swift", "sw2"):
+            # SwiftF0 打底（公开基准的语音/单音语料上 F1@50c 较高）；sw2 再叠加 pm 双向八度守卫：
+            # 正向（pm 为 swift 的 1.22~2.4 倍）修掉八度，反向（pm/swift 0.4~0.6）修 SwiftF0
+            # 往上翻一个八度；两个方向都要求 pm >= 600 Hz，最后做 5 帧（50 ms）中值滤波。
             f0_s = self._swift_f0_curve(x, p_len)
             n = min(len(f0_s), p_len)
             f0_s = np.asarray(f0_s, dtype=np.float64)[:n]
@@ -299,40 +339,11 @@ class Pipeline(object):
                 n = min(len(f0_s), len(f0_p), p_len)
                 f0_s = f0_s[:n]
                 f0_p = np.asarray(f0_p, dtype=np.float64)[:n]
-                ratio = np.divide(f0_p, np.maximum(f0_s, 1e-9))
-                use_pm = (
-                    (f0_p > 0)
-                    & (f0_s > 0)
-                    & (f0_p >= HY2_MIN_PM_HZ)
-                    & (ratio >= HY2_RATIO_LO)
-                    & (ratio <= HY2_RATIO_HI)
-                )
-                f0_s = np.where(use_pm, f0_p, f0_s)
+                f0_s = np.where(_sw2_use_pm(f0_p, f0_s), f0_p, f0_s)
             if _env_str("RVC_F0_CEP_FALLBACK", "0") not in ("", "0", "off", "false", "no"):
                 f0_c, c_str = self._cep_f0_curve(x, f0_s.size)
                 f0_s = _cep_blend(f0_s, f0_c, c_str)
             f0 = _median_filter_voiced(f0_s, HY2_MEDIAN)
-            # 可选后处理（默认关闭）：
-            #   RVC_F0_OCTAVE_ALIGN=1 → 八度一致性对齐 + 去毛刺（缺基频/气声段常见整段八度误判）
-            #   RVC_F0_FILL_MS>0      → 有能量却被判清音的短空洞插值补回
-            align_mode = _env_str("RVC_F0_OCTAVE_ALIGN", "0").lower()
-            if align_mode not in ("", "0", "off", "false", "no"):
-                aligned = _octave_align(
-                    f0,
-                    int(_env_float("RVC_F0_OCTAVE_WIN", 100)),
-                    int(_env_float("RVC_F0_OCTAVE_HOP", 25)),
-                )
-                if align_mode == "auto":
-                    # 只有「相当比例的帧会被移动一个八度」时才认为存在整段八度误判，
-                    # 免得把真实的高音大跳（假声跳进）也抹平。
-                    voiced = (f0 > 0) & (aligned > 0)
-                    if voiced.sum() >= 20:
-                        moved = np.mean(np.abs(np.log2(aligned[voiced] / f0[voiced])) > 0.4)
-                        if moved < _env_float("RVC_F0_OCTAVE_MIN", 0.03):
-                            aligned = f0
-                if aligned is not f0:
-                    f0 = _despike(aligned, _env_float("RVC_F0_DESPIKE", 0.45))
-                    f0 = _median_filter_voiced(f0, HY2_MEDIAN)
             fill_ms = _env_float("RVC_F0_FILL_MS", 0)
             if fill_ms > 0:
                 db = _frame_db(x, f0.size, 16000)
@@ -407,9 +418,26 @@ class Pipeline(object):
                 threshold=0.006,
             ).squeeze().detach().cpu().numpy()
 
+        # 可选外部 f0（编辑优先）：编辑曲线有值的帧一律采用编辑值，不管新检测怎么判；
+        # 新检测只填充编辑曲线没覆盖到的帧。冲突掩码按曲线帧返回，供调用方统计
+        # 「编辑有值但新检测判为清音、仍被强制保留」的帧数。
+        # f0_override 为 None 时一个分支都不走，输出与原来逐样本一致。
+        if f0_override is not None:
+            try:
+                f0, conflict = merge_edit_override(f0, f0_override)
+                # 「不重新追踪」没有新检测，冲突计数没有意义，保持 0。
+                if f0_method != "none":
+                    self._last_f0_forced_plan_mask = conflict
+                    self._last_f0_forced = int(np.sum(conflict))
+            except Exception:
+                traceback.print_exc()
         try:
             uv = f0 == 0
-            f0[uv] = np.interp(np.where(uv)[0], np.where(~uv)[0], f0[~uv])
+            # 保留插值前的清音掩码：RVC 的 protect 就是靠它把无音高帧拉回原特征。
+            self._last_unvoiced = np.asarray(uv, dtype=bool).copy()
+            if np.any(~uv):
+                f0[uv] = np.interp(np.where(uv)[0], np.where(~uv)[0], f0[~uv])
+            # 整段都无音高帧时没有插值基准；保持 0，不要让 np.interp 在空数组上报错。
         except Exception:
             traceback.print_exc()
         f0 *= pow(2, f0_up_key / 12)
@@ -437,6 +465,7 @@ class Pipeline(object):
         index_rate,
         version,
         protect,
+        uv=None,
     ):
         feats = torch.from_numpy(audio0)
         if self.is_half:
@@ -457,7 +486,7 @@ class Pipeline(object):
                 version,
                 padding_mask=padding_mask,
             )
-        if protect < 0.5 and pitch is not None and pitchf is not None:
+        if pitch is not None and pitchf is not None:
             feats0 = feats.clone()
         if (
             not isinstance(index, type(None))
@@ -481,7 +510,7 @@ class Pipeline(object):
             )
 
         feats = F.interpolate(feats.permute(0, 2, 1), scale_factor=2).permute(0, 2, 1)
-        if protect < 0.5 and pitch is not None and pitchf is not None:
+        if pitch is not None and pitchf is not None:
             feats0 = F.interpolate(feats0.permute(0, 2, 1), scale_factor=2).permute(
                 0, 2, 1
             )
@@ -493,10 +522,19 @@ class Pipeline(object):
                 pitch = pitch[:, :p_len]
                 pitchf = pitchf[:, :p_len]
 
-        if protect < 0.5 and pitch is not None and pitchf is not None:
+        if pitch is not None and pitchf is not None:
+            protect_weight = _protect_converted_weight(protect)
             pitchff = pitchf.clone()
             pitchff[pitchf > 0] = 1
-            pitchff[pitchf < 1] = protect
+            if uv is None:
+                # 兼容旧调用：没有保留清音掩码时退回按 pitchf 的 0 值判断。
+                pitchff[pitchf < 1] = protect_weight
+            else:
+                mask = _align_protect_mask(uv, pitchf.shape[1])
+                pitchff = pitchff.masked_fill(
+                    torch.from_numpy(mask).to(pitchf.device).unsqueeze(0),
+                    protect_weight,
+                )
             pitchff = pitchff.unsqueeze(-1)
             feats = feats * pitchff + feats0 * (1 - pitchff)
             feats = feats.to(feats0.dtype)
@@ -554,6 +592,7 @@ class Pipeline(object):
         rms_mix_rate,
         version,
         protect,
+        f0_override=None,
     ):
         if (
             file_index != ""
@@ -592,16 +631,21 @@ class Pipeline(object):
         p_len = audio_pad.shape[0] // self.window
         sid = torch.tensor(sid, device=self.device).unsqueeze(0).long()
         pitch, pitchf = None, None
+        uv = None
         if if_f0 == 1:
             pitch, pitchf = self.get_f0(
                 audio_pad,
                 p_len,
                 f0_up_key,
                 f0_method,
+                f0_override=f0_override,
             )
             pitch = pitch[:p_len]
             pitchf = pitchf[:p_len]
             pitchf = pitchf.astype(np.float32)
+            uv = getattr(self, "_last_unvoiced", None)
+            if uv is not None:
+                uv = np.asarray(uv, dtype=bool).reshape(-1)[:p_len]
             pitch = torch.tensor(pitch, device=self.device).unsqueeze(0).long()
             pitchf = torch.tensor(pitchf, device=self.device).unsqueeze(0).float()
         t2 = ttime()
@@ -623,6 +667,9 @@ class Pipeline(object):
                         index_rate,
                         version,
                         protect,
+                        uv[s // self.window : (t + self.t_pad2) // self.window]
+                        if uv is not None
+                        else None,
                     )[self.t_pad_tgt : -self.t_pad_tgt]
                 )
             else:
@@ -658,6 +705,7 @@ class Pipeline(object):
                     index_rate,
                     version,
                     protect,
+                    uv[t // self.window :] if (uv is not None and t is not None) else uv,
                 )[self.t_pad_tgt : -self.t_pad_tgt]
             )
         else:

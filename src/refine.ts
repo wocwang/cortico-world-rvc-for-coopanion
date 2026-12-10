@@ -10,10 +10,12 @@
  */
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-import type { ConvertDone, PeaksDone, RangeConvertRequest, ReconvertRequest, RestoreRangeRequest } from './engine.ts';
+import { requestTogglePayload, type ConvertDone, type PeaksDone, type RangeConvertRequest, type ReconvertRequest, type RequestToggles, type RestoreRangeRequest } from './engine.ts';
+import { resolveChunkMode, type RvcChunkMode } from './config.ts';
 import {
   defaultSegments,
   readSession,
+  sessionChunkMode,
   sessionDir,
   writeSession,
   type RefineSegment,
@@ -113,13 +115,15 @@ export async function readPeaks(
   return { ...result, id };
 }
 
-export interface RangeOptions {
+export interface RangeOptions extends RequestToggles {
   startSec: number;
   endSec: number;
   /** 留空则沿用会话里的默认参数。 */
   pitch?: number;
   indexRate?: number;
   protect?: number;
+  /** 调音面板保存的整首 f0 曲线；给了就透传给推理。 */
+  f0Curve?: number[];
 }
 
 export interface RangeResult {
@@ -145,7 +149,7 @@ function clampParams(
   return {
     pitch: Math.round(clamp(numberOr(opts.pitch, defaults.pitch), -24, 24)),
     indexRate: clamp(numberOr(opts.indexRate, defaults.indexRate), 0, 1),
-    protect: clamp(numberOr(opts.protect, defaults.protect), 0, 0.5),
+    protect: clamp(numberOr(opts.protect, defaults.protect), 0, 1),
   };
 }
 
@@ -165,6 +169,8 @@ function convertSpan(
   endSec: number,
   params: SegmentParams,
   backupPath?: string,
+  f0Curve?: number[],
+  toggles: RequestToggles = {},
 ): Promise<ConvertDone> {
   return engine.convertRange({
     stem: join(dir, session.stems.vocals),
@@ -177,7 +183,9 @@ function convertSpan(
     voice: session.engine.voice,
     inputPeak: session.source.inputPeak,
     backupPath,
+    ...(f0Curve ? { f0Curve } : {}),
     ...params,
+    ...requestTogglePayload(toggles),
   });
 }
 
@@ -207,7 +215,7 @@ export async function rerunRange(
   // 这样在选段卡片里点「还原」就能退回重跑之前，而不是按默认参数再跑一遍。
   const backupRel = `segments/range-${Date.now().toString(36)}.bak.wav`;
   const done = await convertSpan(
-    engine, dir, session, clampedStart, clampedEnd, params, join(dir, backupRel),
+    engine, dir, session, clampedStart, clampedEnd, params, join(dir, backupRel), opts.f0Curve, opts,
   );
 
   const segment = appendSegment(session, clampedStart, clampedEnd, params);
@@ -223,12 +231,16 @@ export async function rerunRange(
  * 段落参数、静音状态、成品历史、母带记录都不动；只更新默认参数、音色与
  * 冻结的电平比例（新变声结果的 RMS 与旧的不同，不更新会让重混音量跳变）。
  */
-export interface RerunOptions {
+export interface RerunOptions extends RequestToggles {
   pitch?: number;
   indexRate?: number;
   protect?: number;
+  /** 长音频三态；旧调用给的布尔 `chunk` 也仍然接受。 */
+  chunkMode?: RvcChunkMode;
   chunk?: boolean;
   voice?: string;
+  /** 调音面板保存的整首 f0 曲线；给了就透传给推理。 */
+  f0Curve?: number[];
 }
 
 export async function rerunSession(
@@ -244,7 +256,9 @@ export async function rerunSession(
     }
   }
   const params = clampParams(session.converted.defaults, opts);
-  const chunk = opts.chunk === undefined ? session.converted.defaults.chunk : Boolean(opts.chunk);
+  const chunkMode = opts.chunkMode !== undefined || opts.chunk !== undefined
+    ? resolveChunkMode(opts.chunkMode, opts.chunk, undefined)
+    : sessionChunkMode(session.converted.defaults);
   const voice = (opts.voice ?? '').trim() || session.engine.voice;
   const done = await engine.reconvert({
     stem: join(dir, session.stems.vocals),
@@ -254,12 +268,14 @@ export async function rerunSession(
     pitch: params.pitch,
     indexRate: params.indexRate,
     protect: params.protect,
-    chunk,
+    chunkMode,
     expectedSec: session.source.durationSec,
+    ...(opts.f0Curve ? { f0Curve: opts.f0Curve } : {}),
+    ...requestTogglePayload(opts),
   });
 
   const at = new Date().toISOString();
-  session.converted.defaults = { ...params, chunk };
+  session.converted.defaults = { ...params, chunkMode };
   if (voice) session.engine.voice = voice;
   if (typeof done.modelSampleRate === 'number' && done.modelSampleRate > 0) {
     session.engine.modelSampleRate = done.modelSampleRate;
@@ -360,7 +376,7 @@ export function mergeSegmentWithNext(
   return merged;
 }
 
-export interface SegmentOptions {
+export interface SegmentOptions extends RequestToggles {
   pitch?: number;
   indexRate?: number;
   protect?: number;
@@ -386,7 +402,7 @@ export async function redoSegment(
   const params = clampParams(segment.params, opts);
   const backupRel = `segments/${segment.id}.bak.wav`;
   const done = await convertSpan(
-    engine, dir, session, segment.start, segment.end, params, join(dir, backupRel),
+    engine, dir, session, segment.start, segment.end, params, join(dir, backupRel), undefined, opts,
   );
   const at = new Date().toISOString();
   const updated: RefineSegment = {
@@ -434,37 +450,137 @@ export async function revertSegment(
   engine: EngineAdapter,
   id: string,
   segmentId: string,
+  opts: RequestToggles = {},
 ): Promise<SegmentActionResult & { restored: boolean }> {
   const { dir, session } = mustRead(dataDir, id);
   ensureSegments(session);
-  const index = segmentIndex(session, segmentId);
+  // 「还原」同时服务 20 秒段落与选段重跑（range）：两者都按 id 找，range 只能靠备份还原。
+  const index = session.segments.findIndex((item) => item.id === segmentId);
+  if (index < 0) throw new Error(`找不到段落：${segmentId || '(空)'}`);
   const segment = session.segments[index];
   const backupAbs = segment.backup ? join(dir, segment.backup) : '';
   const restored = Boolean(backupAbs && existsSync(backupAbs));
   if (restored) {
-    await engine.restoreRange({
-      conv: join(dir, session.converted.path),
-      backup: backupAbs,
-      start: Math.round(segment.start * session.converted.sampleRate),
-      end: Math.round(segment.end * session.converted.sampleRate),
-    });
+    await restoreBackup(engine, dir, session, segment, backupAbs);
+  } else if (segment.kind === 'range') {
+    // range 记录没有「按默认参数重跑」的退路：那样会把重跑前样本永久覆盖掉。
+    throw new Error('这段重跑的备份不在，无法还原');
   } else {
-    await convertSpan(engine, dir, session, segment.start, segment.end, session.converted.defaults);
+    await convertSpan(engine, dir, session, segment.start, segment.end, session.converted.defaults, undefined, undefined, opts);
   }
   const at = new Date().toISOString();
-  const updated: RefineSegment = {
-    ...segment,
-    params: { ...session.converted.defaults },
-    muted: false,
-    revision: segment.revision + 1,
-    at,
-  };
+  // range 记录保留原始 `at` 与 revision：历史列表按重跑时间排序，还原不该把它顶到最前面。
+  const updated: RefineSegment = segment.kind === 'range'
+    ? { ...segment, ...(restored ? { reverted: true, revertedAt: at } : {}) }
+    : {
+        ...segment,
+        params: { ...session.converted.defaults },
+        muted: false,
+        revision: segment.revision + 1,
+        at,
+      };
   const rest = session.segments.slice();
   rest[index] = updated;
   session.segments = rest;
   session.updatedAt = at;
   writeSession(dataDir, id, session);
   return { session, segment: updated, restored };
+}
+
+/** 逐样本把区间写回备份；range 与 segment 共用。 */
+async function restoreBackup(
+  engine: EngineAdapter,
+  dir: string,
+  session: RefineSession,
+  segment: RefineSegment,
+  backupAbs: string,
+): Promise<void> {
+  await engine.restoreRange({
+    conv: join(dir, session.converted.path),
+    backup: backupAbs,
+    start: Math.round(segment.start * session.converted.sampleRate),
+    end: Math.round(segment.end * session.converted.sampleRate),
+  });
+}
+
+/** 一条选段重跑记录；`reverted` 表示是否已经按备份还原过。 */
+export interface RangeHistoryEntry {
+  id: string;
+  start: number;
+  end: number;
+  at: string;
+  reverted: boolean;
+  /** 记录里是否登记了备份路径（真正能否写回还要看文件在不在）。 */
+  hasBackup: boolean;
+}
+
+/**
+ * 按时间倒序列出所有选段重跑记录（`kind: 'range'`）。
+ * 以数组顺序为准（重跑时追加），时间相同再按数组下标倒序，保证稳定。
+ */
+export function rangeHistory(session: RefineSession): RangeHistoryEntry[] {
+  return session.segments
+    .map((segment, index) => ({ segment, index }))
+    .filter(({ segment }) => segment.kind === 'range')
+    .sort((a, b) => Date.parse(b.segment.at) - Date.parse(a.segment.at) || b.index - a.index)
+    .map(({ segment }) => ({
+      id: segment.id,
+      start: segment.start,
+      end: segment.end,
+      at: segment.at,
+      reverted: segment.reverted === true,
+      hasBackup: Boolean(segment.backup),
+    }));
+}
+
+export interface RangeRevertResult {
+  session: RefineSession;
+  /** 实际还原的记录 id，按执行顺序（时间倒序）。 */
+  restored: string[];
+  /** 没有备份、跳过的记录 id。 */
+  skipped: string[];
+}
+
+/**
+ * 「回到某一次之前」：依次还原该次及之后的所有选段重跑。
+ * 必须按时间倒序执行（后跑的先还原），逐个 `restoreRange`，不能并发。
+ * 备份保留，重复调用幂等；没有备份的记录跳过并回报。
+ */
+export async function revertRangesTo(
+  dataDir: string,
+  engine: EngineAdapter,
+  id: string,
+  rangeId: string,
+): Promise<RangeRevertResult> {
+  const { dir, session } = mustRead(dataDir, id);
+  // 按重跑时间倒序排好，再截取「这一次及更新」的所有记录。
+  // 不依赖数组下标：老会话补段落网格时会对 segments 按区间起点重排。
+  const ordered = session.segments
+    .map((segment, index) => ({ segment, index }))
+    .filter(({ segment }) => segment.kind === 'range')
+    .sort((a, b) => (Date.parse(b.segment.at) || 0) - (Date.parse(a.segment.at) || 0) || b.index - a.index);
+  const targetPos = ordered.findIndex(({ segment }) => segment.id === rangeId);
+  if (targetPos < 0) throw new Error(`找不到重跑记录：${rangeId || '(空)'}`);
+  // ordered 是从新到旧；当前位置及之前（更新）的都要还原，循环顺序本身就是时间倒序。
+  const targets = ordered.slice(0, targetPos + 1);
+  const at = new Date().toISOString();
+  const restored: string[] = [];
+  const skipped: string[] = [];
+  for (const { segment } of targets) {
+    const backupAbs = segment.backup ? join(dir, segment.backup) : '';
+    if (!backupAbs || !existsSync(backupAbs)) {
+      skipped.push(segment.id);
+      continue;
+    }
+    await restoreBackup(engine, dir, session, segment, backupAbs);
+    segment.reverted = true;
+    segment.revertedAt = at;
+    restored.push(segment.id);
+  }
+  if (!restored.length) throw new Error('这些重跑没有可用的备份，无法还原');
+  session.updatedAt = at;
+  writeSession(dataDir, id, session);
+  return { session, restored, skipped };
 }
 
 /** 在段落内切一刀并回写。 */

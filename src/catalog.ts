@@ -1,10 +1,11 @@
 /**
  * 钉住的上游代码与模型资产：每个文件写明字节数、SHA-256 与按顺序尝试的来源。
  *
- * 包体只带推理源码（`vendor/rvc`，约 0.5 MB），**不带权重**：hubert / rmvpe / 示例音色共约 587 MB，
+ * 包体只带推理源码（`vendor/rvc`，约 0.5 MB），**不带权重**：hubert / rmvpe / 示例音色共约 910 MB，
  * 首次安装时下到插件数据目录（`<dataDir>/assets`、`<dataDir>/voices`），断点续传、校验通过才落位。
  *
- * 来源顺序：自有 ModelScope 仓库（还没上传时 404，自动落到下一个）→ hf-mirror（国内可达）→ huggingface。
+ * 来源顺序：自有 ModelScope 仓库（`wocwang/rvc-for-coopanion`，七项资产均已上传且哈希一致）→
+ * hf-mirror（国内可达）→ huggingface。
  */
 
 /** 上游推理代码仓库与 commit；`vendor/rvc` 就是这份代码的瘦身副本（见 `VENDOR_NOTE`）。 */
@@ -32,21 +33,30 @@ export interface PinnedFile {
   sources: readonly string[];
 }
 
-const MS_OWN = 'https://www.modelscope.cn/models/wocwang/rvc-for-coopanion/resolve/master';
+/** 自有魔搭仓库；ffmpeg 的副本（`ffmpeg/<zip>`）也放在这里，见 `src/ffmpeg.ts`。 */
+export const MODELSCOPE_REPO = 'wocwang/rvc-for-coopanion';
+export const MS_OWN = `https://www.modelscope.cn/models/${MODELSCOPE_REPO}/resolve/master`;
 /** 同一个魔搭仓库的下载接口（302 到 CDN）；`resolve` 链路改动时还能从这条走。 */
-const MS_API = 'https://www.modelscope.cn/api/v1/models/wocwang/rvc-for-coopanion/repo';
-const GH_OWN = 'https://github.com/wocwang/cortico-world-rvc-for-coopanion/releases/download/voice-20261028';
+export const MS_API = `https://www.modelscope.cn/api/v1/models/${MODELSCOPE_REPO}/repo`;
+/** 自有魔搭仓库的 `resolve` 与下载接口两端点，按「先 resolve 后 api」前置到其它来源之前。 */
+export const msOwn = (path: string): readonly string[] => [
+  `${MS_OWN}/${path}`,
+  `${MS_API}?Revision=master&FilePath=${path}`,
+];
+/** pymss 的魔搭镜像：分离/拆主唱权重先走这里，上游 HF 只当后备。 */
+const MS_PYMSS = 'https://www.modelscope.cn/models/pymss-project/pymss-models/resolve/master';
+const MS_PYMSS_API = 'https://www.modelscope.cn/api/v1/models/pymss-project/pymss-models/repo';
 const HF_MIRROR = 'https://hf-mirror.com';
 const HF = 'https://huggingface.co';
 const UPSTREAM_PATH = 'lj1995/VoiceConversionWebUI/resolve/main';
 
-/** 上游资产（hubert / rmvpe）：自有魔搭仓库没放这两个，走 hf-mirror 再退官方 HF。 */
+/** 上游资产（hubert / rmvpe）：先走自有魔搭仓库的 `assets/` 副本，再退 hf-mirror 与官方 HF。 */
 function pinnedUpstream(path: string, remote: string, bytes: number, sha256: string): PinnedFile {
   return {
     path,
     bytes,
     sha256,
-    sources: [`${HF_MIRROR}/${remote}`, `${HF}/${remote}`],
+    sources: [...msOwn(`assets/${path}`), `${HF_MIRROR}/${remote}`, `${HF}/${remote}`],
   };
 }
 
@@ -63,34 +73,36 @@ export const ASSET_FILES: readonly PinnedFile[] = [
 ];
 
 /**
- * 自训音色，落到 `<dataDir>/voices`：自有魔搭仓库（两个端点）→ GitHub Release。
- * 魔搭是国内源，GitHub 只当兜底（国内通常不通）。索引落盘统一改名成同名 `.index`。
+ * 自训音色，落到 `<dataDir>/voices`：自有魔搭仓库的两个端点（`resolve` 与下载接口）。
+ * 原先还有一条 GitHub Release `voice-20261028` 兜底，2026-12-08 核查该仓库
+ * `wocwang/cortico-world-rvc-for-coopanion` 没有任何 release 与 tag，旧地址均 404，
+ * 且没有同名资产的替代仓库，因此直接移除；魔搭当前可用，不再指向未经验证的地址。
+ * 索引落盘统一改名成同名 `.index`。
  */
 const voiceFile = (path: string, bytes: number, sha256: string): PinnedFile => ({
   path,
   bytes,
   sha256,
-  sources: [
-    `${MS_OWN}/voices/${path}`,
-    `${MS_API}?Revision=master&FilePath=voices/${path}`,
-    `${GH_OWN}/${path}`,
-  ],
+  sources: msOwn(`voices/${path}`),
 });
 
 /** 官方 DaFeiYu（显示名「星落落大肥鱼」）的落盘 ID；与自训的 `daifeiyu`（小肥鱼）区分开。 */
 export const OFFICIAL_VOICE = 'xll';
 
 /**
- * 官方模型只在上游 Hugging Face：先 hf-mirror，再原站（国内多半不通，只当兜底）。
- * 2026-11-15 核查：HF 上只有 `YukiKaze1337/DaFeiYu_rvc_v2_40k` 这一份，没有可用的
- * 第二个国内镜像；要加源同样得先上传副本。
+ * 官方模型落到自有魔搭仓库 `voices/`（2026-12-08 上传，哈希与钉值一致），再退上游 Hugging Face：
+ * 先 hf-mirror，最后原站（国内多半不通，只当兜底）。
  */
 const OFFICIAL_VOICE_PATH = 'YukiKaze1337/DaFeiYu_rvc_v2_40k/resolve/main';
 const officialVoiceFile = (path: string, remote: string, bytes: number, sha256: string): PinnedFile => ({
   path,
   bytes,
   sha256,
-  sources: [`${HF_MIRROR}/${OFFICIAL_VOICE_PATH}/${remote}`, `${HF}/${OFFICIAL_VOICE_PATH}/${remote}`],
+  sources: [
+    ...msOwn(`voices/${path}`),
+    `${HF_MIRROR}/${OFFICIAL_VOICE_PATH}/${remote}`,
+    `${HF}/${OFFICIAL_VOICE_PATH}/${remote}`,
+  ],
 });
 
 export const VOICE_FILES: readonly PinnedFile[] = [
@@ -106,7 +118,8 @@ export const VOICE_BYTES = VOICE_FILES.reduce((n, f) => n + f.bytes, 0);
 
 /**
  * 人声分离模型，落到 `<dataDir>/uvr5`：UVR-MDX-NET-Inst_HQ_3（UVR 项目训练，MIT），
- * 63.7 MB。国内优先 hf-mirror（两个镜像仓库同一份文件，SHA-256 相同），官方 HF 只当兜底。
+ * 63.7 MB。先走自有魔搭仓库的 `uvr5/` 副本，再退 hf-mirror（两个镜像仓库同一份文件，
+ * SHA-256 相同），官方 HF 只当兜底。
  * 不随包分发；第一次点「一键安装」时下。
  */
 export const UVR_MODEL_FILE = 'UVR-MDX-NET-Inst_HQ_3.onnx';
@@ -117,6 +130,7 @@ export const UVR_FILES: readonly PinnedFile[] = [
     bytes: 66759214,
     sha256: '317554b07fe1ea5279a77f2b1520a41ea4b93432560c4ffd08792c30fddf9adc',
     sources: [
+      ...msOwn(`uvr5/${UVR_REMOTE}`),
       `${HF_MIRROR}/seanghay/uvr_models/resolve/main/${UVR_REMOTE}`,
       `${HF_MIRROR}/Blane187/all_public_uvr_models/resolve/main/${UVR_REMOTE}`,
       `${HF}/seanghay/uvr_models/resolve/main/${UVR_REMOTE}`,
@@ -127,11 +141,8 @@ export const UVR_BYTES = UVR_FILES.reduce((n, f) => n + f.bytes, 0);
 
 /**
  * 高质量分离档：Mel-Band RoFormer（KimberleyJSN，MIT），约 871 MB。
- * 只在配置里显式选「高质量」时才下载；同样国内 hf-mirror 优先，官方 HF 兜底。
- *
- * 2026-11-15 核查：hf-mirror 上没找到同一份文件的第二个国内副本（搜到的
- * `pcunwa/Mel-Band-Roformer-Inst` 是伴奏模型，不是这份人声权重，SHA 也对不上）。
- * 要再加一个国内源，需要先把 913 MB 传到自有魔搭 / HF 仓库；在那之前不编地址。
+ * 只在配置里显式选「高质量」时才下载；国内先走 pymss 魔搭镜像（实测比 hf-mirror 快一倍，
+ * 内容哈希一致），再退 hf-mirror 与官方 HF。
  */
 export const MELBAND_FILE = 'MelBandRoformer.ckpt';
 export const MELBAND_FILES: readonly PinnedFile[] = [
@@ -140,9 +151,83 @@ export const MELBAND_FILES: readonly PinnedFile[] = [
     bytes: 913106900,
     sha256: '87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e',
     sources: [
+      `${MS_PYMSS}/vocal/vocal_extraction/${MELBAND_FILE}`,
+      `${MS_PYMSS_API}?Revision=master&FilePath=vocal/vocal_extraction/${MELBAND_FILE}`,
       `${HF_MIRROR}/KimberleyJSN/melbandroformer/resolve/main/${MELBAND_FILE}`,
       `${HF}/KimberleyJSN/melbandroformer/resolve/main/${MELBAND_FILE}`,
     ],
   },
 ];
 export const MELBAND_BYTES = MELBAND_FILES.reduce((n, f) => n + f.bytes, 0);
+
+/**
+ * 拆主唱档：anvuew/karaoke_bs_roformer（BS-RoFormer karaoke，GPL-3.0），约 195 MB。
+ * 只在开启「拆主唱」后第一次翻唱时下载；不随包分发，各自适用上游许可。
+ * 上游文件名是 `karaoke_bs_roformer_anvuew.*`，落盘改成 `bs_roformer_karaoke_anvuew.*`
+ * 与应用内命名一致；yaml 只作来源/参数留档，推理常量已按它固定。
+ *
+ * 先走 pymss 魔搭镜像：2026-12 上游 anvuew 的 yaml 已改版（1973 B / 5cb3f127…），
+ * 与这里钉的 1978 B / 14d6df6d… 不一致，hf-mirror / 官方 HF 会校验失败；
+ * pymss 那份仍是 1978 B 且哈希一致。
+ */
+export const KARAOKE_FILE = 'bs_roformer_karaoke_anvuew.ckpt';
+export const KARAOKE_YAML_FILE = 'bs_roformer_karaoke_anvuew.yaml';
+const KARAOKE_REMOTE = 'anvuew/karaoke_bs_roformer/resolve/main';
+const KARAOKE_PYMSS_PATH = 'karaoke';
+export const KARAOKE_FILES: readonly PinnedFile[] = [
+  {
+    path: KARAOKE_FILE,
+    bytes: 204486925,
+    sha256: '206d04757cb5f75ca3b55f8a0a48f5c26aa2351d4ff3c7adbfc9affa30ea3ae4',
+    sources: [
+      `${MS_PYMSS}/${KARAOKE_PYMSS_PATH}/karaoke_bs_roformer_anvuew.ckpt`,
+      `${MS_PYMSS_API}?Revision=master&FilePath=${KARAOKE_PYMSS_PATH}/karaoke_bs_roformer_anvuew.ckpt`,
+      `${HF_MIRROR}/${KARAOKE_REMOTE}/karaoke_bs_roformer_anvuew.ckpt`,
+      `${HF}/${KARAOKE_REMOTE}/karaoke_bs_roformer_anvuew.ckpt`,
+    ],
+  },
+  {
+    path: KARAOKE_YAML_FILE,
+    bytes: 1978,
+    sha256: '14d6df6dcf9ddf2eb27f60aa3f26ba3e614996747e291ed46cd70bf453adf722',
+    sources: [
+      `${MS_PYMSS}/${KARAOKE_PYMSS_PATH}/karaoke_bs_roformer_anvuew.yaml`,
+      `${MS_PYMSS_API}?Revision=master&FilePath=${KARAOKE_PYMSS_PATH}/karaoke_bs_roformer_anvuew.yaml`,
+      `${HF_MIRROR}/${KARAOKE_REMOTE}/karaoke_bs_roformer_anvuew.yaml`,
+      `${HF}/${KARAOKE_REMOTE}/karaoke_bs_roformer_anvuew.yaml`,
+    ],
+  },
+];
+export const KARAOKE_BYTES = KARAOKE_FILES.reduce((n, f) => n + f.bytes, 0);
+
+/**
+ * 去混响档：anvuew 的 BS-RoFormer dereverb（SDR 22.5050），约 195 MB。
+ * 上游是 `anvuew/dereverb_mel_band_roformer` 的 BS-RoFormer 版本，权重从 ModelScope
+ * 镜像 `pymss-project/pymss-models` 的 `reverb_echo_control/dereverb/` 取。
+ * 只在开启「去混响」后第一次翻唱时下载；不随包分发，各自适用上游许可。
+ * yaml 只作来源/参数留档，推理常量已按它固定。
+ */
+export const DERVERB_FILE = 'dereverb_bs_roformer_anvuew_sdr_22.5050.ckpt';
+export const DERVERB_YAML_FILE = 'dereverb_bs_roformer_anvuew_sdr_22.5050.yaml';
+const DERVERB_REMOTE = 'reverb_echo_control/dereverb';
+const DERVERB_MS = 'https://www.modelscope.cn/models/pymss-project/pymss-models/resolve/master';
+const DERVERB_MS_API = 'https://www.modelscope.cn/api/v1/models/pymss-project/pymss-models/repo';
+const dereverbSource = (name: string): string[] => [
+  `${DERVERB_MS}/${DERVERB_REMOTE}/${name}`,
+  `${DERVERB_MS_API}?Revision=master&FilePath=${DERVERB_REMOTE}/${name}`,
+];
+export const DERVERB_FILES: readonly PinnedFile[] = [
+  {
+    path: DERVERB_FILE,
+    bytes: 204496717,
+    sha256: 'b4dfa4c4aa251c0afc303e5d512d904a1c2255e51d8d0dbfbddb18d740563d42',
+    sources: dereverbSource('dereverb_bs_roformer_anvuew_sdr_22.5050.ckpt'),
+  },
+  {
+    path: DERVERB_YAML_FILE,
+    bytes: 1626,
+    sha256: '3e2e8ec6b33384b089e5a6d9c80e858d7f10cfa8febbfe28d808d963df56365d',
+    sources: dereverbSource('dereverb_bs_roformer_anvuew_sdr_22.5050.yaml'),
+  },
+];
+export const DERVERB_BYTES = DERVERB_FILES.reduce((n, f) => n + f.bytes, 0);
