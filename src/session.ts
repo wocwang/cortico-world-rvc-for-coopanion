@@ -74,6 +74,10 @@ export interface RefineSegment {
   muted?: boolean;
   /** 段落首次重做前的原始音频（相对会话目录）；还原用。 */
   backup?: string;
+  /** `range` 记录是否已按备份还原；旧会话没有该字段，按未还原处理。 */
+  reverted?: boolean;
+  /** 最近一次还原的时间；仅 `range` 记录使用。 */
+  revertedAt?: string;
 }
 
 /** 默认段落粒度；与 worker 的 20 秒切片对齐，段落边界正好落在交叉淡化接缝上。 */

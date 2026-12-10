@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
-  MIN_RANGE_SEC, appendSegment, ensureSegments, mergeSegmentWithNext, mutedRanges, rangeSamples,
-  rerunRange, rerunSession, splitSegmentIn, type CoverEngineAdapter, type EngineAdapter,
+  MIN_RANGE_SEC, appendSegment, ensureSegments, mergeSegmentWithNext, mutedRanges, rangeHistory, rangeSamples,
+  rerunRange, rerunSession, revertRangesTo, revertSegment, splitSegmentIn, type CoverEngineAdapter, type EngineAdapter,
 } from '../src/refine.ts';
 import { createSession, defaultSegments, readSession, writeSession } from '../src/session.ts';
 import type { RefineSession, RefineSegment } from '../src/session.ts';
@@ -268,6 +268,109 @@ describe('原地重新翻唱', () => {
     }
   });
 });
+describe('选段重跑历史与还原', () => {
+  function rangeRecord(
+    id: string, at: string, start: number, end: number, backup: string,
+  ): RefineSegment {
+    return {
+      id, start, end, revision: 1, at, kind: 'range', backup,
+      params: { pitch: 0, indexRate: 0.3, protect: 0.33 },
+    };
+  }
+
+  it('按时间倒序列出所有重跑，并带是否已还原与备份状态', () => {
+    const session = record();
+    session.segments = [
+      rangeRecord('r1', '2026-11-10T01:00:00.000Z', 0, 1, 'segments/range-a.bak.wav'),
+      rangeRecord('r2', '2026-11-10T02:00:00.000Z', 2, 3, 'segments/range-b.bak.wav'),
+      rangeRecord('r3', '2026-11-10T03:00:00.000Z', 4, 5, 'segments/range-c.bak.wav'),
+    ];
+    session.segments[1].reverted = true;
+    const history = rangeHistory(session);
+    expect(history.map((item) => item.id)).toEqual(['r3', 'r2', 'r1']);
+    expect(history[0]).toMatchObject({ start: 4, end: 5, reverted: false, hasBackup: true });
+    expect(history[1].reverted).toBe(true);
+  });
+
+  it('逐条还原幂等，保留原始重跑时间；「回到这次之前」按时间倒序写回', async () => {
+    const data = mkdtempSync(join(tmpdir(), 'rvc-range-history-'));
+    try {
+      const { id, dir } = createSession(data);
+      const rec = record();
+      rec.id = id;
+      const t1 = '2026-11-10T01:00:00.000Z';
+      const t2 = '2026-11-10T02:00:00.000Z';
+      const t3 = '2026-11-10T03:00:00.000Z';
+      rec.segments = [
+        rangeRecord('r1', t1, 0, 1, 'segments/range-a.bak.wav'),
+        rangeRecord('r2', t2, 2, 3, 'segments/range-b.bak.wav'),
+        rangeRecord('r3', t3, 4, 5, 'segments/range-c.bak.wav'),
+      ];
+      writeSession(data, id, rec);
+      mkdirSync(join(dir, 'segments'), { recursive: true });
+      for (const rel of ['segments/range-a.bak.wav', 'segments/range-b.bak.wav', 'segments/range-c.bak.wav']) {
+        writeFileSync(join(dir, rel), Buffer.alloc(64));
+      }
+      const calls: string[] = [];
+      const engine: EngineAdapter = {
+        peaks: async () => { throw new Error('不该调用'); },
+        convertRange: async () => { throw new Error('不该调用'); },
+        restoreRange: async (req) => {
+          calls.push(req.backup.slice(dir.length + 1).split(sep).join('/'));
+          return { ms: 1, sampleRate: 44100, channels: 1 };
+        },
+      };
+
+      // 单条还原：只写回自己，`at` 不被改写（否则历史排序会乱）。
+      const one = await revertSegment(data, engine, id, 'r2');
+      expect(calls).toEqual(['segments/range-b.bak.wav']);
+      expect(one.segment.reverted).toBe(true);
+      expect(one.segment.at).toBe(t2);
+      // 重复还原同一份备份不出错，备份保留。
+      await revertSegment(data, engine, id, 'r2');
+      expect(calls).toHaveLength(2);
+      expect(readSession(data, id)?.segments.find((item) => item.id === 'r2')?.backup)
+        .toBe('segments/range-b.bak.wav');
+
+      // 回到 r2 之前：r2 及之后的 r3 都要还原，且按时间倒序（r3 先、r2 后）。
+      calls.length = 0;
+      const all = await revertRangesTo(data, engine, id, 'r2');
+      expect(all.restored).toEqual(['r3', 'r2']);
+      expect(calls).toEqual(['segments/range-c.bak.wav', 'segments/range-b.bak.wav']);
+      const stored = readSession(data, id)!;
+      expect(stored.segments.find((item) => item.id === 'r3')?.reverted).toBe(true);
+      expect(stored.segments.find((item) => item.id === 'r2')?.reverted).toBe(true);
+
+      // 再点一次同样成功（幂等），顺序不变。
+      calls.length = 0;
+      await revertRangesTo(data, engine, id, 'r2');
+      expect(calls).toEqual(['segments/range-c.bak.wav', 'segments/range-b.bak.wav']);
+    } finally {
+      rmSync(data, { recursive: true, force: true });
+    }
+  });
+
+  it('range 记录没有备份时拒绝还原，不会按默认参数重跑覆盖样本', async () => {
+    const data = mkdtempSync(join(tmpdir(), 'rvc-range-nobak-'));
+    try {
+      const { id } = createSession(data);
+      const rec = record();
+      rec.id = id;
+      rec.segments = [rangeRecord('r1', '2026-11-10T01:00:00.000Z', 0, 1, '')];
+      rec.segments[0].backup = undefined;
+      writeSession(data, id, rec);
+      const engine: EngineAdapter = {
+        peaks: async () => { throw new Error('不该调用'); },
+        convertRange: async () => { throw new Error('不该调用'); },
+        restoreRange: async () => { throw new Error('不该调用'); },
+      };
+      await expect(revertSegment(data, engine, id, 'r1')).rejects.toThrow('备份不在');
+    } finally {
+      rmSync(data, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('选段重跑留备份', () => {
   it('重跑前的样本写进 segments/range-*.bak.wav，并记在段上供「还原」使用', async () => {
     const data = mkdtempSync(join(tmpdir(), 'rvc-range-'));
