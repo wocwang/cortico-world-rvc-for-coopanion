@@ -2393,7 +2393,14 @@ const coverPanel: WebUiPanel = {
         // 「打开文件夹」：直接在资源管理器里打开这个会话目录（原声、分轨、成品都在里面）。
         let rowOpenLine: HTMLElement | null = null;
         acts.append(
-          ui.button(t.recentResume, { size: 'sm', onClick: () => chooseSession(s.id) }),
+          ui.button(t.recentResume, {
+            size: 'sm',
+            onClick: () => {
+              chooseSession(s.id);
+              // 「继续编辑」是从底部列表回到顶部主表单，保留跳转；会话下拉仍保持当前滚动位置。
+              sheet.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            },
+          }),
           ui.button(t.recentExport, { size: 'sm', onClick: () => toggleExport(row, s) }),
           ui.button(t.librarySave, { size: 'sm', onClick: () => toggleLibrary(row, s) }),
           ui.button(t.recentRowOpen, {

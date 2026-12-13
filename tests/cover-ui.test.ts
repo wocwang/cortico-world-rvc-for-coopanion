@@ -15,13 +15,22 @@ function functionBlock(name: string): string {
   return client.slice(start, end);
 }
 
-describe('结果编辑选择会话后不自动跳转', () => {
-  it('选会话不再调用 scrollIntoView，只刷新结果编辑数据', () => {
-    expect(client).not.toContain('sheet.scrollIntoView');
+describe('结果编辑选择会话后的跳转', () => {
+  it('会话下拉不滚动，只刷新结果编辑数据', () => {
     const block = functionBlock('function chooseSession(');
     expect(block).not.toContain('scrollIntoView');
     expect(block).toContain('void loadRefine(id)');
     expect(block).toContain('drawWave()');
+  });
+
+  it('从最近翻唱点「继续编辑」保留回到顶部主表单的跳转', () => {
+    const start = client.indexOf('ui.button(t.recentResume');
+    const end = client.indexOf('ui.button(t.recentExport', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const block = client.slice(start, end);
+    expect(block).toContain('chooseSession(s.id)');
+    expect(block).toContain("sheet.scrollIntoView({ behavior: 'smooth', block: 'start' })");
   });
 
   it('选跑调区间只展开折叠卡，不滚动页面', () => {
