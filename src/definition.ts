@@ -80,7 +80,7 @@ function voiceOptions(language: Language): Array<{ value: string; label: string 
 
 export const RVC: WorldDefinition<RvcConfigSection> = {
   id: RVC_ID,
-  label: 'RVC唱歌-大肥鱼',
+  label: 'rvc变声与翻唱',
   defaults: () => structuredClone(RVC_DEFAULTS),
   configOptions(kind, language) {
     if (kind === TIER_OPTIONS) return tierOptions(language);

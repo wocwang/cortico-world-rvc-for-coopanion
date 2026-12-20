@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname, parse, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Logger, ToolOutcome, WorldHost } from 'cortico/core/types.ts';
 import { RVC_DEFAULTS, configGroups, idleDelayMs } from '../src/config.ts';
@@ -11,7 +11,7 @@ import { createSession, readSession, writeSession, type RefineSession } from '..
 import { saveToLibrary } from '../src/library.ts';
 import type { SongPlayer } from '../src/player.ts';
 import { parseWav, type WavInfo } from '../src/wav.ts';
-import { RvcWorld, isMemoryError, resolveCoverMix, resolveRemixMix, resolveVoice } from '../src/world.ts';
+import { RvcWorld, assertSafeUninstallTarget, isMemoryError, resolveCoverMix, resolveRemixMix, resolveVoice } from '../src/world.ts';
 import type { BiliClient, BiliPick, SearchHit } from '../src/bili.ts';
 
 const roots: string[] = [];
@@ -267,8 +267,51 @@ describe('World 面板数据面', () => {
     expect(after.items.find((i) => i.id === 'uvr5')?.bytes).toBe(0);
   });
 
-  it('卸载高质量分离只删 Mel-Band，默认模型还在', async () => {
+  it('默认配置下卸载 venv 只删数据目录里的 venv，不会碰当前工作目录', async () => {
     const { invoke, dataDir } = await makeWorld();
+    mkdirSync(join(dataDir, 'venv', 'Scripts'), { recursive: true });
+    writeFileSync(join(dataDir, 'venv', 'Scripts', 'python.exe'), Buffer.alloc(8));
+    await invoke('uninstall', ['venv']);
+    expect(existsSync(join(dataDir, 'venv'))).toBe(false);
+    expect(existsSync(dataDir)).toBe(true);
+  });
+
+  it('卸载目标护栏：相对路径、盘根、受保护目录及其上级都拒绝', () => {
+    const data = mkdtempSync(join(tmpdir(), 'rvc-uninstall-guard-'));
+    try {
+      const opts = { dataDir: data, packageDir: join(data, 'pkg') };
+      expect(() => assertSafeUninstallTarget('', opts)).toThrow('不是绝对路径');
+      expect(() => assertSafeUninstallTarget('.', opts)).toThrow('不是绝对路径');
+      expect(() => assertSafeUninstallTarget(parse(resolve(data)).root, opts)).toThrow('磁盘根目录');
+      expect(() => assertSafeUninstallTarget(resolve(data), opts)).toThrow('拒绝卸载');
+      expect(() => assertSafeUninstallTarget(resolve(dirname(data)), opts)).toThrow('拒绝卸载');
+      expect(() => assertSafeUninstallTarget(resolve(data, 'pkg'), opts)).toThrow('插件包目录');
+      expect(() => assertSafeUninstallTarget(resolve(data, 'pkg', 'x'), opts)).toThrow('插件包目录');
+      // 显式配置成当前工作目录也不行：CWD 永远在受保护名单里。
+      expect(() => assertSafeUninstallTarget(process.cwd(), {
+        ...opts, explicitDirs: [process.cwd()],
+      })).toThrow('受保护目录');
+    } finally {
+      rmSync(data, { recursive: true, force: true });
+    }
+  });
+
+  it('只允许数据目录内的子目录，或用户显式配置的外部目录本身', () => {
+    const data = mkdtempSync(join(tmpdir(), 'rvc-uninstall-guard-'));
+    const external = mkdtempSync(join(tmpdir(), 'rvc-uninstall-ext-'));
+    try {
+      const opts = { dataDir: data, packageDir: join(data, 'pkg'), explicitDirs: [external] };
+      expect(assertSafeUninstallTarget(join(data, 'venv'), opts)).toBe(resolve(data, 'venv'));
+      expect(assertSafeUninstallTarget(external, opts)).toBe(resolve(external));
+      expect(() => assertSafeUninstallTarget(join(external, 'child'), opts)).toThrow('不在插件数据目录内');
+      expect(() => assertSafeUninstallTarget(join(data, '..', 'outside'), opts)).toThrow('不在插件数据目录内');
+    } finally {
+      rmSync(data, { recursive: true, force: true });
+      rmSync(external, { recursive: true, force: true });
+    }
+  });
+
+  it('卸载高质量分离只删 Mel-Band，默认模型还在', async () => {    const { invoke, dataDir } = await makeWorld();
     const uvr5 = join(dataDir, 'uvr5');
     mkdirSync(uvr5, { recursive: true });
     writeFileSync(join(uvr5, UVR_MODEL_FILE), Buffer.alloc(64));

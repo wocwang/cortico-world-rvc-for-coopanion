@@ -10,7 +10,8 @@
  */
 import { appendFileSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { basename, dirname, extname, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Language } from 'cortico/core/language.ts';
@@ -68,6 +69,50 @@ const CONVERT_DEFAULTS_FILE = 'convert-defaults.json';
 const COVER_TOGGLES_FILE = 'cover-toggles.json';
 /** 「试听这段」单次最多回 60 秒，避免把整首 WAV 塞进面板 RPC。 */
 const PREVIEW_MAX_SEC = 60;
+
+/** child 是否严格位于 parent 目录之内（不含 parent 本身）。 */
+function isInsideDir(child: string, parent: string): boolean {
+  const rel = relative(resolve(parent), resolve(child));
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+export interface UninstallTargetOptions {
+  dataDir: string;
+  packageDir: string;
+  /** 用户显式配置、允许删除的外部目录。 */
+  explicitDirs?: string[];
+}
+
+/**
+ * 卸载前护栏：目标必须是绝对路径，且只能是插件数据目录内的子目录或用户显式配置的目录本身；
+ * 盘根、当前工作目录、数据目录 / 包目录 / 用户主目录本身及其上级都拒绝删除。
+ */
+export function assertSafeUninstallTarget(raw: string, opts: UninstallTargetOptions): string {
+  const text = String(raw ?? '').trim();
+  if (!text || !isAbsolute(text)) {
+    throw new RvcError('param', `拒绝卸载：目标不是绝对路径（${text || '空'}）`);
+  }
+  const target = resolve(text);
+  if (target === parse(target).root) {
+    throw new RvcError('param', `拒绝卸载：不能删除磁盘根目录（${target}）`);
+  }
+  const dataDir = resolve(opts.dataDir);
+  const explicit = (opts.explicitDirs ?? []).filter((dir) => dir.trim() !== '').map((dir) => resolve(dir));
+  if (!isInsideDir(target, dataDir) && !explicit.includes(target)) {
+    throw new RvcError('param', `拒绝卸载：目标不在插件数据目录内（${target}）`);
+  }
+  const packageDir = resolve(opts.packageDir);
+  if (target === packageDir || isInsideDir(target, packageDir)) {
+    throw new RvcError('param', `拒绝卸载：不能删除插件包目录（${packageDir}）`);
+  }
+  // 目标等于受保护目录，或是它的上级，都会连带删掉受保护目录。
+  for (const guard of [dataDir, packageDir, resolve(process.cwd()), resolve(homedir())]) {
+    if (target === guard || isInsideDir(guard, target)) {
+      throw new RvcError('param', `拒绝卸载：目标包含受保护目录（${guard}）`);
+    }
+  }
+  return target;
+}
 // 桌宠翻唱比变声贵得多：15 分钟提示、30 分钟拒绝；清唱不混音，放宽到 30 / 60 分钟。
 const COVER_WARN_SEC = 15 * 60;
 const COVER_MAX_SEC = 30 * 60;
@@ -3510,8 +3555,19 @@ export class RvcWorld implements World {
       uvr5: this.uvrDir,
       sessions: sessionsRoot(this.opts.dataDir),
     };
-    const target = targets[id];
-    if (!target) throw new RvcError('param', `未知的模型：${id}`);
+    const rawTarget = targets[id];
+    if (!rawTarget) throw new RvcError('param', `未知的模型：${id}`);
+    // 用户在配置里显式指定的外部目录才允许删；默认目录必须落在数据目录内。
+    const cfg = this.opts.cfg;
+    const explicitDirs: string[] = [];
+    if (cfg.pythonPath.trim()) explicitDirs.push(dirname(dirname(this.pythonPath)));
+    if (cfg.assetsDir.trim()) explicitDirs.push(this.assetsDir);
+    if (cfg.voicesDir.trim()) explicitDirs.push(this.voicesDir);
+    const target = assertSafeUninstallTarget(rawTarget, {
+      dataDir: this.opts.dataDir,
+      packageDir: this.opts.packageDir,
+      explicitDirs,
+    });
     await this.engine?.stop();
     rmSync(target, { recursive: true, force: true });
     if (id === 'venv') this.venv?.reset();
