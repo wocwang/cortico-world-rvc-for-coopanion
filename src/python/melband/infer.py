@@ -59,7 +59,10 @@ def _demix(
         step: int = CHUNK_SIZE // NUM_OVERLAP,
         fade: int = None,
 ) -> np.ndarray:
-    """滑窗推理并做加权拼接；mix 是 [2, n]，返回同形状的 vocals。"""
+    """滑窗推理并做加权拼接；mix 是 CPU 上的 [2, n]，返回同形状的 vocals。
+
+    逐块 H2D/D2H，加权累加留在 CPU，避免在 GPU 上常驻整曲混音与累加张量。
+    """
     chunk = chunk_size
     fade = chunk // 10 if fade is None else fade
     border = chunk - step
@@ -67,35 +70,37 @@ def _demix(
     if mix.shape[1] > 2 * border and border > 0:
         mix = nn.functional.pad(mix, (border, border), mode="reflect")
 
-    windowing = _windowing_array(chunk, fade, device)
+    windowing = _windowing_array(chunk, fade, "cpu")
     total = mix.shape[1]
-    result = torch.zeros((1, 2, total), dtype=torch.float32, device=device)
-    counter = torch.zeros((1, 2, total), dtype=torch.float32, device=device)
+    result = torch.zeros((1, 2, total), dtype=torch.float32)
+    counter = torch.zeros((1, 2, total), dtype=torch.float32)
 
-    with torch.autocast("cuda", dtype=torch.float16):
-        with torch.inference_mode():
-            i = 0
-            while i < total:
-                part = mix[:, i:i + chunk]
-                length = part.shape[-1]
-                if length < chunk:
-                    if length > chunk // 2 + 1:
-                        part = nn.functional.pad(part, (0, chunk - length), mode="reflect")
-                    else:
-                        part = nn.functional.pad(part, (0, chunk - length, 0, 0), mode="constant", value=0)
+    with torch.inference_mode():
+        i = 0
+        while i < total:
+            part = mix[:, i:i + chunk]
+            length = part.shape[-1]
+            if length < chunk:
+                if length > chunk // 2 + 1:
+                    part = nn.functional.pad(part, (0, chunk - length), mode="reflect")
+                else:
+                    part = nn.functional.pad(part, (0, chunk - length, 0, 0), mode="constant", value=0)
 
-                out = model(part.unsqueeze(0))[0]
-                window = windowing.clone()
-                if i == 0:
-                    window[:fade] = 1
-                elif i + chunk >= total:
-                    window[-fade:] = 1
+            with torch.autocast("cuda", dtype=torch.float16):
+                out = model(part.unsqueeze(0).to(device))[0]
+            out = out.cpu().float()
 
-                result[..., i:i + length] += out[..., :length] * window[..., :length]
-                counter[..., i:i + length] += window[..., :length]
-                i += step
+            window = windowing.clone()
+            if i == 0:
+                window[:fade] = 1
+            elif i + chunk >= total:
+                window[-fade:] = 1
 
-    sources = (result / counter).cpu().numpy()
+            result[..., i:i + length] += out[..., :length] * window[..., :length]
+            counter[..., i:i + length] += window[..., :length]
+            i += step
+
+    sources = (result / counter).numpy()
     np.nan_to_num(sources, copy=False, nan=0.0)
     if mix.shape[1] > 2 * border and border > 0:
         sources = sources[..., border:-border]
@@ -109,7 +114,8 @@ class MelBandSeparator:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA 不可用")
         free, _total = torch.cuda.mem_get_info()
-        # 实测整首（约 2 分 20 秒）峰值 2.14 GB：留一点余量，低于 3 GB 直接回退。
+        # 逐块推理 + Linear fp16 后整首（约 2 分 14 秒）峰值约 1.1 GB（模型常驻约 0.45 GB）：
+        # 留一点余量，低于 3 GB 直接回退。
         if free < 3 * 1024 ** 3:
             raise RuntimeError("显存不足（可用 %.1f GB，需要约 3 GB）" % (free / 1024 ** 3))
 
@@ -117,13 +123,19 @@ class MelBandSeparator:
         self.model = MelBandRoformer(**CONFIG)
         state = torch.load(model_path, map_location="cpu", weights_only=True)
         self.model.load_state_dict(state)
+        # 冻结参数并只把 Linear 权重/偏置存成 fp16：前向走 autocast 时不再为 fp32 权重
+        # 生成第二份 fp16 缓存，也省掉每次 matmul 的权重重转。
+        self.model.requires_grad_(False)
+        for module in self.model.modules():
+            if isinstance(module, nn.Linear):
+                module.half()
         self.model.to(self.device).eval()
         torch.backends.cudnn.benchmark = True
         self.provider = "CUDA"
 
     def separate(self, mix: np.ndarray):
         source = np.ascontiguousarray(mix, dtype=np.float32)
-        tensor = torch.from_numpy(source).to(self.device)
+        tensor = torch.from_numpy(source)
         vocals = _demix(self.model, tensor, self.device)
         instrumental = source - vocals
         return vocals, instrumental
@@ -213,7 +225,7 @@ class DereverbSeparator:
         amount = min(1.0, max(0.0, float(strength)))
         if amount <= 0.0:
             return source.copy()
-        tensor = torch.from_numpy(source).to(self.device)
+        tensor = torch.from_numpy(source)
         dry = _demix(
             self.model,
             tensor,
@@ -255,7 +267,7 @@ class KaraokeSeparator:
 
     def separate(self, mix: np.ndarray):
         source = np.ascontiguousarray(mix, dtype=np.float32)
-        tensor = torch.from_numpy(source).to(self.device)
+        tensor = torch.from_numpy(source)
         lead = _demix(
             self.model,
             tensor,

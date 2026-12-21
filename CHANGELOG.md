@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.34 — 2026-12-21
+
+- **Mel-Band 分离降低显存占用**：`_demix` 改为逐块 H2D/D2H，整曲混音与加权累加
+  （result / counter）留在 CPU，不再把整首歌和累加张量常驻显卡；Mel-Band 模型冻结全部参数，
+  只把 `nn.Linear` 权重/偏置存成 fp16，前向继续走 fp16 autocast，省掉每次 matmul 的权重重转
+  与 autocast 的 fp16 权重缓存。动机是高质量分离峰值过高、模型常驻显存偏大。在 0.5.33 基线上
+  用 134.118 秒立体声原曲复测（RTX 5070 Ti Laptop，torch 2.7.1+cu128）：
+  `max_memory_allocated` 峰值 2184→1091.5 MiB、`max_memory_reserved` 2376→1388 MiB、
+  NVML 整卡增量冷态 2615.9→1303.8 MiB / 热态 2620→1221 MiB、模型常驻 allocated
+  883.1→454.5 MiB、RSS 峰值 3529.5→3371 MiB（采样线程 3455.5→3360.5 MiB）；
+  冷态 `separate()` 墙钟 14.16→14.22 s、热态 12.12→12.25 s，耗时基本持平；
+  改造前后 vocals / instrumental 逐采样位级一致（最大绝对差 0）。
+- **CUDA Graph 共享显存池并及时释放**：按设备共享一份 `graph_pool_handle()`，抓图传入共享
+  pool，不同输入形状的图复用同一块显存，而不是各自私有、随长度种类累积；新增 `release()`
+  在缓存淘汰、清缓存、单图超预算与回放 OOM 时释放图 / 输入 / 输出引用，并在释放后
+  `gc.collect()` + `torch.cuda.empty_cache()`。保留 `RVC_CUDA_GRAPH=0` 低显存回退，不做尾片补齐。
+  动机是连续多种长度请求下私有 graph pool 叠加推高 `reserved` 与整卡占用。在 0.5.33 基线上
+  用 16 次请求（14 种长度 4096–7424，超过缓存上限 8 触发 6 次淘汰，另含 2 次命中）复测：
+  抓图 14 / 命中 2 / 淘汰 6 与改造前一致，`reserved` 峰值 1188→862 MiB，NVML 整卡增量峰值
+  1134.5→815.6 MiB，清缓存后 `reserved` 均回到 428 MiB；总墙钟 1600→1656 ms 基本持平，
+  未观察到提速；16 次输出逐采样零差异，`RVC_CUDA_GRAPH=0` 时零抓图且与 eager 位级一致。
+- **验证**：`tsc --noEmit`、`npm run build`、全量 vitest（30 文件 479 项）、
+  `describe:extension` 与 `check:extension` 全部通过。
+
 ## 0.5.33 — 2026-12-20
 
 - **卸载路径护栏（修 #1）**：`uninstall()` 删除前先校验目标必须是绝对路径，且只能是插件数据目录内的

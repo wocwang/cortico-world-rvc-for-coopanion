@@ -24,6 +24,8 @@ _DEFAULT_MIN_FREE_MB = 3072
 
 _probe_lock = threading.Lock()
 _probe_result = None
+_pool_lock = threading.Lock()
+_graph_pools = {}
 # 所有 owner 上的图缓存；请求结束后统一释放，避免私有池跨请求累积。
 _caches = weakref.WeakSet()
 
@@ -61,6 +63,23 @@ def _empty_cache():
             torch.cuda.empty_cache()
     except Exception:
         pass
+
+
+def _graph_pool(device):
+    """返回每张卡共享的一份 graph memory pool token。
+
+    同一进程里不同输入形状各抓一张图时，共享 pool 让这些图复用同一块显存区域，
+    而不是每张图各自私有一份、随长度种类线性累积。
+    """
+    cuda_device = _cuda_device(device)
+    index = cuda_device.index if cuda_device.index is not None else torch.cuda.current_device()
+    with _pool_lock:
+        pool = _graph_pools.get(index)
+        if pool is None:
+            with torch.cuda.device(cuda_device):
+                pool = torch.cuda.graph_pool_handle()
+            _graph_pools[index] = pool
+        return pool
 
 
 def _is_oom(error):
@@ -172,8 +191,9 @@ class _CapturedCall:
         self.bytes = 0
         free_before = _free_bytes(device)
         self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph), torch.no_grad():
-            self.output = function(*self.inputs)
+        with torch.cuda.device(device):
+            with torch.cuda.graph(self.graph, pool=_graph_pool(device)), torch.no_grad():
+                self.output = function(*self.inputs)
         torch.cuda.synchronize(device)
         free_after = _free_bytes(device)
         # 图私有池不会出现在 torch.cuda.memory_allocated 里，只能用空闲显存的下降量估算。
@@ -193,6 +213,12 @@ class _CapturedCall:
             self.done_event = torch.cuda.Event(blocking=False)
             self.done_event.record(stream)
             return output
+
+    def release(self):
+        self.done_event = None
+        self.output = None
+        self.inputs = ()
+        self.graph = None
 
 
 class _GraphCache:
@@ -218,9 +244,13 @@ class _GraphCache:
 
     def clear(self):
         with self.lock:
+            entries = list(self.entries.values())
             self.entries.clear()
             self.bytes = 0
             self.failures.clear()
+        for entry in entries:
+            entry.release()
+        del entries
         gc.collect()
         _empty_cache()
 
@@ -239,28 +269,34 @@ class _GraphCache:
     def _evict_before_capture(self):
         """捕新图前先腾位置：否则旧图 + 新图的私有池会同时驻留，12 GB 卡照样会炸。"""
         max_entries, _, _ = self._limits()
-        evicted = False
+        evicted = []
         while len(self.entries) >= max_entries:
             _signature, entry = self.entries.popitem(last=False)
+            evicted.append(entry)
             self.bytes -= entry.bytes
             self.eviction_count += 1
-            evicted = True
         if evicted:
+            for entry in evicted:
+                entry.release()
+            del evicted
             gc.collect()
             _empty_cache()
 
     def _evict(self):
         max_entries, max_bytes, _ = self._limits()
-        evicted = False
+        evicted = []
         # 至少保留刚捕获的这张（在末尾）；超预算的旧图先释放。
         while len(self.entries) > 1 and (
             len(self.entries) > max_entries or self.bytes > max_bytes
         ):
             _signature, entry = self.entries.popitem(last=False)
+            evicted.append(entry)
             self.bytes -= entry.bytes
             self.eviction_count += 1
-            evicted = True
         if evicted:
+            for entry in evicted:
+                entry.release()
+            del evicted
             gc.collect()
             _empty_cache()
 
@@ -304,6 +340,8 @@ class _GraphCache:
                     removed = self.entries.pop(signature, None)
                     if removed is not None:
                         self.bytes -= removed.bytes
+                    entry.release()
+                    del removed, entry
                     self.fallback_count += 1
                     gc.collect()
                     _empty_cache()
@@ -322,6 +360,8 @@ class _GraphCache:
                 removed = self.entries.pop(signature, None)
                 if removed is not None:
                     self.bytes -= removed.bytes
+                    removed.release()
+                del removed
             self.clear()
             return self._run_eager(function, inputs)
         with self.lock:
