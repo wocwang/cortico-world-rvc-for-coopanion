@@ -11,6 +11,7 @@ import { createSession, readSession, writeSession, type RefineSession } from '..
 import { saveToLibrary } from '../src/library.ts';
 import type { SongPlayer } from '../src/player.ts';
 import { parseWav, type WavInfo } from '../src/wav.ts';
+import { isVoiceBarWav } from '../src/voice-bar.ts';
 import { RvcWorld, assertSafeUninstallTarget, isMemoryError, resolveCoverMix, resolveRemixMix, resolveVoice } from '../src/world.ts';
 import type { BiliClient, BiliPick, SearchHit } from '../src/bili.ts';
 
@@ -1083,6 +1084,25 @@ describe('rvc_find / rvc_status / rvc_stop', () => {
     expect((await call(world, 'rvc_status')).text).toContain('Nothing is playing');
   });
 
+  it('rvc_sing forQq=true 命中翻唱库时回执附带 QQ 语音条 WAV 附件', async () => {
+    const player = fakePlayer();
+    const { world, dataDir } = await makeWorld({}, () => player);
+    const src = join(dataDir, 'seed.wav');
+    writeFileSync(src, pcm16Wav(1));
+    saveToLibrary({ root: join(dataDir, 'library'), kind: 'cover', title: '晴天', sourcePath: src });
+    const play = await call(world, 'rvc_sing', { song: '晴天', kind: 'cover', forQq: true });
+    expect(play.text).toContain('Playing "晴天"');
+    expect(play.blobs?.length).toBe(1);
+    const blob = play.blobs![0] as { bytes: Uint8Array; mime: string; name?: string; fallbackText: string };
+    expect(blob.mime).toBe('audio/wav');
+    expect(blob.name).toMatch(/\.wav$/);
+    expect(blob.fallbackText).toContain('qq_send');
+    expect(isVoiceBarWav(Buffer.from(blob.bytes))).toBe(true);
+
+    const local = await call(world, 'rvc_sing', { song: '晴天', kind: 'cover' });
+    expect(local.blobs).toBeUndefined();
+  });
+
   it('自然播完后播放状态回到 nothing，并推一条完成事件给宿主', async () => {
     const player = fakePlayer();
     const events: Array<{ text: string; type: string }> = [];
@@ -1559,6 +1579,30 @@ describe('自动生成失败上报', () => {
 
     await call(world, 'rvc_stop');
     expect((await call(world, 'rvc_status')).text).not.toContain('failed at');
+  });
+
+  it('rvc_sing forQq=true 后台翻唱开始时播放事件附带语音条附件', async () => {
+    const player = fakePlayer();
+    const events: Array<{ text: string; blobs?: unknown[] }> = [];
+    const { world, dataDir } = await makeWorld(
+      { autoStart: false, saveToLibrary: false, keepStems: false },
+      () => player,
+      withAudio(),
+      eventHost(events),
+    );
+    installUvr(dataDir);
+    (world as unknown as { engine: ReturnType<typeof fakeEngine> }).engine = fakeEngine(async (req) => {
+      writeFileSync(req.output, pcm16Wav(1));
+      return { ms: 1, durationSec: 1, sampleRate: 44100 };
+    });
+    const out = await call(world, 'rvc_sing', { song: '起风了', bvid: 'BV0000000001', forQq: true });
+    expect(out.failed).toBeUndefined();
+    await waitFor(() => events.some((event) => event.text.includes('Started playing') && (event.blobs?.length ?? 0) > 0));
+    const started = events.find((event) => event.text.includes('Started playing'));
+    expect(started?.blobs?.length).toBe(1);
+    const blob = started!.blobs![0] as { bytes: Uint8Array; mime: string };
+    expect(blob.mime).toBe('audio/wav');
+    expect(isVoiceBarWav(Buffer.from(blob.bytes))).toBe(true);
   });
 
   it('引擎起不来时走现有代码路径也能上报，不需要动宿主', async () => {
@@ -2242,7 +2286,7 @@ describe('rvc_convert 翻唱模式与伴奏检测', () => {
     return { ...built, input };
   };
 
-  it('有伴奏 + kind=cover：走完整翻唱并说明带伴奏', async () => {
+  it('有伴奏 + kind=cover：走完整翻唱、说明带伴奏并附带 QQ 语音条附件', async () => {
     const { world, dataDir, input } = await prepare();
     const { engine, seen } = fakeCoverEngine();
     (world as unknown as { engine: typeof engine }).engine = engine;
@@ -2257,6 +2301,11 @@ describe('rvc_convert 翻唱模式与伴奏检测', () => {
     expect(saved.startsWith(join(dataDir, 'out'))).toBe(true);
     expect(saved).toMatch(/cover-[\d-]+\.wav$/);
     expect(existsSync(saved)).toBe(true);
+    expect(out.blobs?.length).toBe(1);
+    const blob = out.blobs![0] as { bytes: Uint8Array; mime: string; fallbackText: string };
+    expect(blob.mime).toBe('audio/wav');
+    expect(blob.fallbackText).toContain('qq_send');
+    expect(isVoiceBarWav(Buffer.from(blob.bytes))).toBe(true);
   });
 
   it('有伴奏 + kind=clean：只输出变声人声并丢弃伴奏', async () => {

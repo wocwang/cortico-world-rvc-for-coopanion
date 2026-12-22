@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.35 — 2026-12-22
+
+- **QQ 语音条附件**：`rvc_convert` 成功时回执附带整理好的语音条 WAV；`rvc_sing` 新增 `forQq` 参数，传 `true` 时命中翻唱库的回执或后台翻唱开始播放的 `rvc.playback` 事件附带同样的附件。
+- 附件每段 ≤15 MiB（低于 QQ-final `voiceFile` 的 16 MiB 上限）：合规 WAV 原样复用；需要整理时转成单声道 PCM16，过大依次降到 24 kHz / 16 kHz / 8 kHz，仍超限就按 16 kHz 切成多段；非 WAV 输入（如 MP3）先经 ffmpeg 解码。工具描述与环境提示词要求把附件句柄交给 `qq_send` 的 `voiceFile` 发语音条，不退回文字或文件。
+- 文档：`docs/使用说明.md` 新增第 12 节「QQ 语音条」。
+- 验证：`pnpm typecheck`、新增 `tests/voice-bar.test.ts` 与 `world.test.ts` 回归、`pnpm test`（全量）、`describe:extension`、`check:extension`。
+
 ## 0.5.34 — 2026-12-21
 
 - **Mel-Band 分离降低显存占用**：`_demix` 改为逐块 H2D/D2H，整曲混音与加权累加

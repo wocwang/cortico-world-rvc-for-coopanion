@@ -16,8 +16,8 @@ import { listVoices } from './voices.ts';
 const DESCRIBE: WorldDescribe = {
   tools: describeTools(RVC_TOOL_DECLS, {
     rvc_sing: {
-      zh: '从翻唱库按歌名或随机点一首，本机外放；精确命中直接播，只有相近版本时先问；默认唱法读配置，明确要另一种时再传 kind。网上搜歌时单 P 超长视频直接跳过并报条数；多 P 合集先返回分 P 列表，带 p 或 cid 再调一次只下载选中的那一 P。',
-      en: 'Plays a saved song from the local cover library through the speakers — by name or random; exact titles play directly, close versions are confirmed first; the default singing type comes from settings. When searching online, overlong single videos are skipped and counted, while a multi-part collection returns its part list first; call again with p or cid to download just the chosen part.',
+      zh: '从翻唱库按歌名或随机点一首，本机外放；精确命中直接播，只有相近版本时先问；默认唱法读配置，明确要另一种时再传 kind。forQq=true 时回执或后台完成后的 rvc.playback 事件会附带 QQ 语音条 WAV 附件。网上搜歌时单 P 超长视频直接跳过并报条数；多 P 合集先返回分 P 列表，带 p 或 cid 再调一次只下载选中的那一 P。',
+      en: 'Plays a saved song from the local cover library through the speakers — by name or random; exact titles play directly, close versions are confirmed first; the default singing type comes from settings. With forQq=true, the result or the later rvc.playback event carries QQ voice-message WAV attachments. When searching online, overlong single videos are skipped and counted, while a multi-part collection returns its part list first; call again with p or cid to download just the chosen part.',
     },
     rvc_find: {
       zh: '按关键词在翻唱库里找歌，空关键词列出全部；找到后把准确标题交给 rvc_sing。',
@@ -32,8 +32,8 @@ const DESCRIBE: WorldDescribe = {
       en: 'Start the local RVC engine and wait until ready; a cold start can take tens of seconds.',
     },
     rvc_convert: {
-      zh: '把一段现成录音换成桌宠音色；mode=voice 保留说话内容（默认），mode=cover 对本地歌曲做完整翻唱，分离后自动检测伴奏，无伴奏时只输出人声；kind 只在 cover 模式生效（清唱 / 带伴奏）。file 可给文件或目录，目录会列出最近的音频；返回保存路径、大概用时与实际走的路径，回复像人话。',
-      en: 'Converts one existing recording into the pet voice; mode=voice (default) keeps the speech, while mode=cover makes a full cover of a local song, detects the backing track after separation and skips mixing when there is none; kind only applies to cover mode (clean or with backing track). file may be a file or a folder that is listed; returns the saved path, roughly how long it took and the path actually taken, in plain language.',
+      zh: '把一段现成录音换成桌宠音色；mode=voice 保留说话内容（默认），mode=cover 对本地歌曲做完整翻唱，分离后自动检测伴奏，无伴奏时只输出人声；kind 只在 cover 模式生效（清唱 / 带伴奏）。file 可给文件或目录，目录会列出最近的音频；返回保存路径、大概用时与实际走的路径，回复像人话。成功结果同时附带 QQ 语音条 WAV 附件（每段 ≤16 MiB，过大自动降采样 / 分段）；发 QQ 语音时把附件句柄交给 qq_send 的 voiceFile。',
+      en: 'Converts one existing recording into the pet voice; mode=voice (default) keeps the speech, while mode=cover makes a full cover of a local song, detects the backing track after separation and skips mixing when there is none; kind only applies to cover mode (clean or with backing track). file may be a file or a folder that is listed; returns the saved path, roughly how long it took and the path actually taken, in plain language. Successful results also carry QQ voice-message WAV attachments (at most 16 MiB each; downsampled or split when too large); pass their handles to qq_send voiceFile for a QQ voice message.',
     },
     rvc_volume: {
       zh: '调整或读取播放音量 0–100；正在播放的歌会立即按新音量在原位置重开。',
@@ -47,8 +47,8 @@ const DESCRIBE: WorldDescribe = {
   events: [{
     type: 'rvc.playback',
     description: {
-      zh: '播放状态变化：后台翻唱开始播放、自然播完、被停止，或自动生成 / 播放失败（含失败阶段与下一步）。',
-      en: 'Playback status changes: a background cover starts playing, a song finishes, playback is stopped, or automatic generation/playback fails (with the failed stage and next step).',
+      zh: '播放状态变化：后台翻唱开始播放、自然播完、被停止，或自动生成 / 播放失败（含失败阶段与下一步）。点歌带 forQq=true 时，后台翻唱开始播放的事件附带 QQ 语音条 WAV 附件。',
+      en: 'Playback status changes: a background cover starts playing, a song finishes, playback is stopped, or automatic generation/playback fails (with the failed stage and next step). When rvc_sing was called with forQq=true, the playback-start event carries QQ voice-message WAV attachments.',
     },
     trigger: 'debounce',
     tags: ['snapshot'],

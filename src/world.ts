@@ -15,7 +15,7 @@ import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve,
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Language } from 'cortico/core/language.ts';
-import type { Logger, ToolDef, ToolOutcome, World, WorldHost, WorldLamp, WorldWebUiDecl } from 'cortico/core/types.ts';
+import type { BlobInput, Logger, ToolDef, ToolOutcome, World, WorldHost, WorldLamp, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { clampVolume, chunkToggles, configGroups, convertDefaults as configConvertDefaults, DEFAULT_PORT, effectiveChunkMode, idleDelayMs, resolveChunkMode, RVC_DEFAULTS, RVC_ID, worldLabel, type ConvertDefaults, type RvcChunkMode, type RvcConfigSection, type RvcF0Method, type RvcTier } from './config.ts';
 import { DERVERB_FILES, KARAOKE_FILES, MELBAND_FILES, UVR_MODEL_FILE, type PinnedFile } from './catalog.ts';
 import { RvcEngine, RvcError, parseRequestToggles, type AutoKeyInfo, type ConvertDone, type EngineState } from './engine.ts';
@@ -41,6 +41,7 @@ import { findSongs, pickSong } from './sing.ts';
 import { classifyOverlongHits, defaultBiliClient, isBvid, isBlockingWarning, OVERLONG_SEC, pickCandidates, searchBiliWithFallback, songTitleFromBili, type BiliClient, type BiliPage, type BiliPick, type SearchHit } from './bili.ts';
 import { RVC_TOOL_DECLS } from './tools.ts';
 import { HOARSE_DEFAULT, readHoarseTable } from './hoarse.ts';
+import { prepareVoiceBarFile, type VoiceBarPart } from './voice-bar.ts';
 import { clock, parseWav, readWavMono, sliceWav } from './wav.ts';
 
 const WORKER_SCRIPT = fileURLToPath(new URL('./python/worker.py', import.meta.url));
@@ -587,7 +588,7 @@ export class RvcWorld implements World {
       promptDocs: [{
         key: `worlds.${RVC_ID}.envPrompt`,
         title: `${worldLabel(language)} · 环境提示词`,
-        description: '桌宠点歌：rvc_sing 按歌名从翻唱库取歌，省略 song 随机；不传 kind 时用配置里的默认类型，明确要另一种才传 kind。',
+        description: '桌宠点歌：rvc_sing 按歌名从翻唱库取歌，省略 song 随机；不传 kind 时用配置里的默认类型，明确要另一种才传 kind；发 QQ 语音时传 forQq 并把附件句柄交给 qq_send voiceFile。',
         path: ENV_PROMPT_PATH,
         role: 'envPrompt',
         vars: [
@@ -2465,8 +2466,35 @@ export class RvcWorld implements World {
     return 'nothing is playing';
   }
 
+  /** 语音条附件：把成品整理成聊天插件可直接语音条发送的 WAV；准备失败只记日志。 */
+  private async voiceBarBlobs(sourcePath: string, label: string): Promise<BlobInput[]> {
+    let parts: VoiceBarPart[] | null = null;
+    try {
+      parts = await prepareVoiceBarFile(sourcePath, {
+        ffmpeg: this.ffmpeg?.bins().ffmpeg ?? 'ffmpeg',
+        tmpDir: join(this.opts.dataDir, 'tmp'),
+      });
+    } catch (err) {
+      this.log?.warn('语音条附件准备失败', { path: sourcePath, err: err instanceof Error ? err.message : String(err) });
+      return [];
+    }
+    if (!parts?.length) return [];
+    const total = parts.length;
+    const name = safeSongName(label).slice(0, 60) || 'rvc-song';
+    const blobs: BlobInput[] = parts.map((part) => ({
+      bytes: part.wav,
+      mime: 'audio/wav',
+      name: total > 1 ? `${name}-${part.part}.wav` : `${name}.wav`,
+      fallbackText: total > 1
+        ? `QQ voice message WAV part ${part.part}/${total} (mono PCM16, within the size limit). When the person asks to send this to QQ as a voice message, pass every part in order to qq_send's voiceFile parameter; keep it as a voice message, not text or a file.`
+        : "QQ voice message WAV (within the size limit). When the person asks to send this to QQ as a voice message, pass this handle to qq_send's voiceFile parameter; keep it as a voice message, not text or a file.",
+    }));
+    this.log?.info('已准备语音条附件', { parts: total, bytes: parts.reduce((sum, part) => sum + part.wav.length, 0), sampleRate: parts[0]?.sampleRate });
+    return blobs;
+  }
+
   /** 只在有宿主事件能力时投递；单测的假宿主没有 pushEvent，直接跳过。 */
-  private pushPlayback(text: string, trigger: 'debounce' | 'piggyback'): void {
+  private pushPlayback(text: string, trigger: 'debounce' | 'piggyback', blobs?: BlobInput[]): void {
     const host = this.host;
     if (!host || typeof host.pushEvent !== 'function') return;
     void host.pushEvent({
@@ -2477,20 +2505,21 @@ export class RvcWorld implements World {
       text: `[RVC] ${text}`,
       origin: 'internal',
       tags: ['snapshot'],
+      ...(blobs?.length ? { blobs } : {}),
     }, { trigger }).catch((err: unknown) => {
       this.log?.warn('RVC 播放状态事件没有送出', { err: err instanceof Error ? err.message : String(err) });
     });
   }
 
   /** 记下开始播放；返回代次，结束回调据此决定是否还改状态。 */
-  private beginPlayback(title: string, kind: LibraryKind, notify: boolean): number {
+  private beginPlayback(title: string, kind: LibraryKind, notify: boolean, blobs?: BlobInput[]): number {
     const id = ++this.playbackId;
     this.playback = { id, title, kind, durationSec: 0, startedAt: Date.now() };
     // 成功开播就算这次失败已经翻篇，别让旧原因一直挂在 rvc_status 上。
     this.lastAutoSingFailure = null;
     if (notify) {
       const label = kind === 'clean' ? 'clean vocal' : 'cover';
-      this.pushPlayback(`Started playing "${title}" (${label}).`, 'debounce');
+      this.pushPlayback(`Started playing "${title}" (${label}).`, 'debounce', blobs);
     }
     return id;
   }
@@ -2522,6 +2551,8 @@ export class RvcWorld implements World {
     const kind: LibraryKind = args.kind === 'cover' ? 'cover' : args.kind === 'clean' ? 'clean' : this.singKind();
     // source=bilibili 表示用户已经否掉了库里的相近版本，明确要去找原版。
     const source = args.source === 'bilibili' ? 'bilibili' : 'library';
+    // 回执 / 播放完成事件附带可直接发 QQ 语音条的 WAV 附件；本机外放默认不生成。
+    const forQq = args.forQq === true;
     // 用户在候选表里点了具体一条：按 BV 号直接下载，不再重新搜索、不再换一首。
     const bvid = typeof args.bvid === 'string' && isBvid(args.bvid.trim()) ? args.bvid.trim() : '';
     // 多 P 合集的分 P：p 从 1 开始，cid 是分 P 的 cid；两者都传时以 cid 为准。
@@ -2551,11 +2582,16 @@ export class RvcWorld implements World {
         }
         const id = this.beginPlayback(pick.entry.title, kind, false);
         try {
-          const { durationSec } = await player.playFile(full, { onEnded: () => this.finishPlayback(id) });
+          const playback = player.playFile(full, { onEnded: () => this.finishPlayback(id) });
+          const blobs = forQq ? this.voiceBarBlobs(full, pick.entry.title) : Promise.resolve([]);
+          const [{ durationSec }, voiceBlobs] = await Promise.all([playback, blobs]);
           this.updatePlaybackDuration(id, durationSec);
           this.log?.info('桌宠点歌', { title: pick.entry.title, kind, file: pick.entry.file, seconds: durationSec });
           const label = kind === 'clean' ? 'clean vocal, no backing track' : 'cover, with backing track';
-          return { text: `Playing "${pick.entry.title}" now — ${label}, ${clock(durationSec)} long.` };
+          return {
+            text: `Playing "${pick.entry.title}" now — ${label}, ${clock(durationSec)} long.`,
+            ...(voiceBlobs.length ? { blobs: voiceBlobs } : {}),
+          };
         } catch (err) {
           this.finishPlayback(id, 'failed');
           return {
@@ -2705,7 +2741,7 @@ export class RvcWorld implements World {
       return { text: 'Cancelled: another song was requested.' };
     }
     const displayTitle = wantedTitle || download.title || query;
-    this.startAutoSing(generation, displayTitle, kind, download.source, player);
+    this.startAutoSing(generation, displayTitle, kind, download.source, player, forQq);
     const spoken = displayTitle;
     return {
       text: `I haven't sung "${spoken}" before, so I'm making it now. It usually takes a few minutes and starts playing on its own — say another song if you change your mind.`,
@@ -2985,11 +3021,13 @@ export class RvcWorld implements World {
           pitch, indexRate, protect, separator, kind, noAccompaniment,
           instRmsDb: result.instRmsDb, vocalRmsDb: result.vocalRmsDb, levelGapDb,
         });
+        const voiceBlobs = await this.voiceBarBlobs(savedPath, basename(target));
         return {
           text: both(
             `All done — I made a cover of "${basename(target)}" in ${took.en}.${noteEn}\nSaved to: ${savedPath}\nI used ${voiceText.en}.${pitchText.en ? ` ${pitchText.en}` : ''}\n${outcomeEn}`,
             `弄好了：「${basename(target)}」翻唱完成，用时${took.zh}。${noteZh}\n文件：${savedPath}\n用的是${voiceText.zh}。${pitchText.zh}\n${outcomeZh}`,
           ),
+          ...(voiceBlobs.length ? { blobs: voiceBlobs } : {}),
         };
       }
 
@@ -3029,12 +3067,15 @@ export class RvcWorld implements World {
         file: target, voice: usedVoice, ms: Math.round(elapsed * 1000), format,
         pitch, indexRate, protect, separator,
       });
+      const voiceBlobs = await this.voiceBarBlobs(savedPath, basename(target));
+      const attachments = voiceBlobs.length ? { blobs: voiceBlobs } : {};
       if (mode === 'cover') {
         return {
           text: both(
             `All done — I changed the voice in "${basename(target)}" to ${voiceText.en}. It took ${took.en}.${noteEn}\nSaved to: ${savedPath}${pitchText.en ? `\n${pitchText.en}` : ''}\nYou said to treat the file as already just vocals, so I didn't separate or mix anything — the output is the converted vocal only.`,
             `弄好了：「${basename(target)}」已经换成${voiceText.zh}，用时${took.zh}。${noteZh}\n文件：${savedPath}${pitchText.zh ? `\n${pitchText.zh}` : ''}\n这次按「输入本来就是人声」处理，没有分离也没有混音，输出只有变声后的人声。`,
           ),
+          ...attachments,
         };
       }
       return {
@@ -3042,6 +3083,7 @@ export class RvcWorld implements World {
           `All done — I changed the voice in "${basename(target)}" to ${voiceText.en}. It took ${took.en}.${noteEn}\nSaved to: ${savedPath}${pitchText.en ? `\n${pitchText.en}` : ''}`,
           `弄好了：「${basename(target)}」已经换成${voiceText.zh}，用时${took.zh}。${noteZh}\n文件：${savedPath}${pitchText.zh ? `\n${pitchText.zh}` : ''}`,
         ),
+        ...attachments,
       };
     } catch (err) {
       const why = err instanceof Error ? err.message : String(err);
@@ -3191,6 +3233,7 @@ export class RvcWorld implements World {
     kind: LibraryKind,
     source: string,
     player: SongPlayer,
+    forQq = false,
   ): void {
     this.autoSingBusy = true;
     this.autoSingQuery = title;
@@ -3222,7 +3265,8 @@ export class RvcWorld implements World {
           return;
         }
         const playTitle = result.library?.title ?? title;
-        const id = this.beginPlayback(playTitle, kind, true);
+        const voiceBlobs = forQq ? await this.voiceBarBlobs(target, playTitle) : [];
+        const id = this.beginPlayback(playTitle, kind, true, voiceBlobs);
         try {
           const { durationSec } = await player.playFile(target, { onEnded: () => this.finishPlayback(id) });
           this.updatePlaybackDuration(id, durationSec);
