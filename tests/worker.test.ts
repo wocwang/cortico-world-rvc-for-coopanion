@@ -8,6 +8,9 @@ const PYTHON = spawnSync('python', ['--version'], { stdio: 'ignore' }).status ==
 const NUMPY = PYTHON
   ? spawnSync(PYTHON, ['-c', 'import numpy'], { stdio: 'ignore' }).status === 0
   : false;
+const SCIPY = NUMPY
+  ? spawnSync(PYTHON, ['-c', 'import scipy.signal, scipy.ndimage'], { stdio: 'ignore' }).status === 0
+  : false;
 
 /** 在子进程里 import worker.py，只调用模块级的纯函数（不初始化 torch / 模型）。 */
 function runWorkerHelpers(): Record<string, unknown> {
@@ -203,6 +206,99 @@ print(json.dumps({"msg": message}))
 `);
     expect(out.msg).toContain('ffmpeg');
     expect(out.msg).toContain('一键安装');
+  });
+});
+
+describe('worker 混音防削波', () => {
+  it.skipIf(!NUMPY)('防削波方式缺省/非法时回落峰值限幅，scale 仅认显式值', () => {
+    const out = runWorkerProbe(String.raw`
+print(json.dumps({
+    "default": mod._clip_mode({}),
+    "limit": mod._clip_mode({"clipMode": "limit"}),
+    "scale": mod._clip_mode({"clipMode": "scale"}),
+    "upper": mod._clip_mode({"clipMode": " SCALE "}),
+    "bogus": mod._clip_mode({"clipMode": "hard"}),
+}))
+`);
+    expect(out.default).toBe('limit');
+    expect(out.limit).toBe('limit');
+    expect(out.scale).toBe('scale');
+    expect(out.upper).toBe('scale');
+    expect(out.bogus).toBe('limit');
+  });
+
+  it.skipIf(!SCIPY)('峰值限幅只压超限瞬态峰：其余样本不动，人声抬高不再连累伴奏', () => {
+    const out = runWorkerProbe(String.raw`
+import numpy as np
+sr = 44100
+n = sr
+t = np.arange(n) / sr
+inst = 0.5 * np.sin(2 * np.pi * 110 * t)
+voc = 0.4 * np.sin(2 * np.pi * 440 * t)
+voc[22050] += 0.8
+mix = inst + voc * 1.5
+over = int(abs(mix).max() > 0.99)
+lim, lscale, ldb = mod._apply_clip_guard(mix, "limit")
+sca, sscale, sdb = mod._apply_clip_guard(mix, "scale")
+flat = np.asarray(lim).reshape(-1)
+quiet = 5000
+print(json.dumps({
+    "over": over,
+    "limitScale": float(lscale),
+    "limitDb": float(ldb),
+    "scaleScale": float(sscale),
+    "scaleDb": float(sdb),
+    "limitPeak": float(np.abs(np.asarray(lim)).max()),
+    "scalePeak": float(np.abs(np.asarray(sca)).max()),
+    "limitQuietErr": float(abs(flat[quiet] - mix[quiet])),
+    "scaleQuietDiff": float(abs(np.asarray(sca).reshape(-1)[quiet] - mix[quiet])),
+    "expectedScaleQuietDiff": float(abs(mix[quiet] - mix[quiet] * float(sscale))),
+    "peakReduced": float(abs(flat[22050]) < abs(mix[22050])),
+    "belowScale": float(mod._apply_clip_guard(inst, "limit")[1]),
+    "belowDb": float(mod._apply_clip_guard(inst, "limit")[2]),
+}))
+`);
+    expect(out.over).toBe(1);
+    // 峰值限幅：不整体缩放，只压超限峰；远离峰值的样本原样保留（伴奏不变小）。
+    expect(out.limitScale).toBe(1);
+    expect(Number(out.limitDb)).toBeGreaterThan(0);
+    expect(Number(out.limitPeak)).toBeLessThanOrEqual(0.9901);
+    expect(Number(out.limitQuietErr)).toBeLessThan(1e-6);
+    expect(out.peakReduced).toBe(1);
+    // 整体缩放（旧行为）：全曲一起按 0.99/peak 缩小。
+    expect(Number(out.scaleScale)).toBeLessThan(1);
+    expect(out.scaleDb).toBe(0);
+    expect(Number(out.scalePeak)).toBeLessThanOrEqual(0.99 + 1e-6);
+    expect(Number(out.scaleQuietDiff)).toBeCloseTo(Number(out.expectedScaleQuietDiff), 6);
+    // 没有超限时不缩放也不限幅。
+    expect(out.belowScale).toBe(1);
+    expect(out.belowDb).toBe(0);
+  });
+
+  it.skipIf(!SCIPY)('流式块限幅增益：远离峰值处为 1，峰值处压低且输出不超上限', () => {
+    const out = runWorkerProbe(String.raw`
+import numpy as np
+sr = 44100
+n = sr
+t = np.arange(n) / sr
+sig = 0.3 * np.sin(2 * np.pi * 220 * t)
+sig[22050] = 1.4
+stereo = np.stack([sig, sig * 0.8], axis=1)
+gain = mod._limit_block_gain(stereo, sr, 0.99)
+applied = stereo * gain[:, None]
+print(json.dumps({
+    "frames": int(gain.shape[0]),
+    "far": float(gain[5000]),
+    "atPeak": float(gain[22050]),
+    "peak": float(np.abs(applied).max()),
+    "bounded": int(float(gain.min()) > 0 and float(gain.max()) <= 1.0),
+}))
+`);
+    expect(out.frames).toBe(44100);
+    expect(out.far).toBe(1);
+    expect(Number(out.atPeak)).toBeLessThan(1);
+    expect(Number(out.peak)).toBeLessThanOrEqual(0.99 + 1e-6);
+    expect(out.bounded).toBe(1);
   });
 });
 

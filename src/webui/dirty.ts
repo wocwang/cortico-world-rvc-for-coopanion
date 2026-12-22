@@ -19,6 +19,8 @@ export interface CoverParams {
   fadeInSec: number;
   fadeOutSec: number;
   format: string;
+  /** 防削波方式：limit / scale；只影响混音。 */
+  clipMode?: string;
   /** 是否有 BGM；不传按 true。 */
   withBgm?: boolean;
   /** 和声回混比例；只在拆主唱时有意义。 */
@@ -65,6 +67,7 @@ export function coverDirty(current: CoverParams, applied: CoverParams): CoverDir
       !same(current.fadeInSec, applied.fadeInSec) ||
       !same(current.fadeOutSec, applied.fadeOutSec) ||
       current.format !== applied.format ||
+      (current.clipMode ?? 'limit') !== (applied.clipMode ?? 'limit') ||
       (current.withBgm !== false) !== (applied.withBgm !== false) ||
       !same(current.backGain ?? 0.4, applied.backGain ?? 0.4),
   };

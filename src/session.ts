@@ -8,7 +8,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { resolveChunkMode, type RvcChunkMode } from './config.ts';
+import { resolveChunkMode, type RvcChunkMode, type RvcClipMode } from './config.ts';
 
 export const SESSION_VERSION = 1;
 /** `<yyyyMMdd-HHmmss>-<4hex>`；也用于挡住 `../` 之类的路径穿越。 */
@@ -23,6 +23,8 @@ export interface SessionMix {
   fadeInSec: number;
   fadeOutSec: number;
   peakScale: number;
+  /** 这次混音用的防削波方式；旧会话没有该字段，按峰值限幅处理。 */
+  clipMode?: RvcClipMode;
   /** 这次成品是否带伴奏；旧会话没有该字段，按有 BGM 处理。 */
   withBgm?: boolean;
   /** 拆主唱时 back 的线性回混比例；旧会话或未拆主唱时没有。 */

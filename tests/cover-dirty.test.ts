@@ -60,11 +60,17 @@ describe('翻唱按钮的 dirty 判定', () => {
       { fadeInSec: 1.5 },
       { fadeOutSec: 2 },
       { format: 'mp3' },
+      { clipMode: 'scale' },
       { withBgm: false },
       { backGain: 0.6 },
     ] satisfies Array<Partial<CoverParams>>) {
       expect(coverDirty(with_(patch), base)).toEqual({ inference: false, mix: true });
     }
+  });
+
+  it('防削波方式只算混音改动，缺省等价于峰值限幅', () => {
+    expect(coverDirty(with_({ clipMode: 'limit' }), base)).toEqual({ inference: false, mix: false });
+    expect(coverDirty(with_({ clipMode: 'scale' }), with_({ clipMode: 'limit' }))).toEqual({ inference: false, mix: true });
   });
 
   it('和声音量默认 0.4：省略与显式 0.4 等价，去混响强度不算混音改动', () => {

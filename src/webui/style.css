@@ -1,3 +1,31 @@
+/* 引擎未就绪时点按钮的浮层小窗：居中、像小弹窗，自动淡出，不拦点击。 */
+.rvc-popup {
+  position: fixed;
+  left: 50%;
+  top: 42%;
+  transform: translate(-50%, -50%);
+  z-index: 200;
+  padding: 12px 26px;
+  border-radius: 12px;
+  border: 1px solid var(--line-2, rgba(127, 127, 127, .35));
+  background: var(--sheet, #1f2126);
+  color: var(--ink, #eaeaea);
+  box-shadow: 0 18px 48px -18px var(--shadow-strong, rgba(0, 0, 0, .7));
+  font-size: 14px;
+  white-space: nowrap;
+  pointer-events: none;
+  animation: rvc-popup-in .16s ease-out both;
+}
+.rvc-popup.is-leaving { animation: rvc-popup-out .2s ease-in both; }
+@keyframes rvc-popup-in {
+  from { opacity: 0; transform: translate(-50%, calc(-50% + 8px)) scale(.96); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+@keyframes rvc-popup-out {
+  from { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  to { opacity: 0; transform: translate(-50%, calc(-50% - 8px)) scale(.98); }
+}
+
 /* RVC 面板：状态行、参数网格、音频与日志。配色沿用宿主主题变量。 */
 .rvc-row { display: grid; grid-template-columns: 5em auto 1fr auto; align-items: center; gap: .6em; padding: .35em 0; }
 .rvc-row[hidden] { display: none; }

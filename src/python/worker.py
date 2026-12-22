@@ -41,6 +41,7 @@ stdout 只放协议行（原 fd 被 dup 出来单独写，其余输出统统改�
 """
 
 import json
+import math
 import os
 import sys
 import time
@@ -221,6 +222,63 @@ def _peak_envelope(audio, sample_rate):
             folded = np.pad(folded, (0, frames - folded.size), mode="edge")
         envelope = np.maximum(envelope, folded[:frames])
     return envelope
+
+
+# 混音防削波：limit = 只压超限瞬态峰（默认）；scale = 整条等比缩放（旧行为）。
+CLIP_CEILING = 0.99
+CLIP_CEILING_DB = 20.0 * math.log10(CLIP_CEILING)
+CLIP_MODES = ("limit", "scale")
+
+
+def _clip_mode(req: dict) -> str:
+    """请求里的防削波方式；没带或非法时按默认的峰值限幅处理。"""
+    mode = str(req.get("clipMode") or "").strip().lower()
+    return mode if mode in CLIP_MODES else "limit"
+
+
+def _limit_block_gain(data, sample_rate=44100, ceiling=CLIP_CEILING):
+    """给一段混合信号算平滑限幅增益（逐帧 1 维）；流式混音用，只压超限瞬态峰。"""
+    import numpy as np
+    from scipy.ndimage import minimum_filter1d
+    from scipy.signal import resample_poly
+
+    arr = np.asarray(data, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    frames = int(arr.shape[0])
+    envelope = np.zeros(frames, dtype=np.float64)
+    for ch in range(arr.shape[1]):
+        upsampled = np.abs(resample_poly(arr[:, ch], 4, 1))
+        usable = (upsampled.size // 4) * 4
+        folded = upsampled[:usable].reshape(-1, 4).max(axis=1)
+        if folded.size < frames:
+            folded = np.pad(folded, (0, frames - folded.size), mode="edge")
+        envelope = np.maximum(envelope, folded[:frames])
+    gain = np.minimum(1.0, ceiling / np.maximum(envelope, 1e-9))
+    if float(gain.min()) >= 0.999999:
+        return np.ones(frames, dtype=np.float64)
+    # 前视 3 ms + 汉宁平滑：和母带限幅同一套形状，但只作用在流式块上。
+    lookahead = max(1, int(round(0.003 * sample_rate)))
+    window = 2 * lookahead + 1
+    ahead = minimum_filter1d(gain, size=window, mode="nearest")
+    smooth = np.hanning(window + 2)[1:-1].astype(np.float64)
+    smooth /= smooth.sum()
+    return np.minimum(np.clip(np.convolve(ahead, smooth, mode="same"), 0.0, 1.0), 1.0)
+
+
+def _apply_clip_guard(audio, mode, sample_rate=44100):
+    """整段已混好的信号按防削波方式处理；返回 (处理后音频, 整体缩放倍率, 最大限幅 dB)。"""
+    import numpy as np
+
+    data = np.asarray(audio, dtype=np.float64)
+    peak = float(np.abs(data).max()) if data.size else 0.0
+    if peak <= CLIP_CEILING:
+        return data, 1.0, 0.0
+    if mode == "scale":
+        scale = CLIP_CEILING / peak
+        return data * scale, scale, 0.0
+    limited, reduction = _limit_true_peak(data, sample_rate, CLIP_CEILING_DB)
+    return limited, 1.0, float(reduction)
 
 
 def _limit_true_peak(audio, sample_rate, ceiling_db):
@@ -2791,26 +2849,21 @@ def main() -> int:
                     back_mix = np.pad(back_mix, ((0, 0), (0, n - back_mix.shape[1])))
                 elif back_mix.shape[1] > n:
                     back_mix = back_mix[:, :n]
+            clip_mode = _clip_mode(req)
             if with_bgm:
                 out = instrumental + np.tile(conv, (2, 1)) * gain
                 if back_mix is not None:
                     out = out + back_mix * back_gain
-                peak = float(np.abs(out).max())
-                scale = 1.0
-                if peak > 0.99:
-                    scale = 0.99 / peak
-                    out *= scale
+                out, scale, limit_db = _apply_clip_guard(out, clip_mode, 44100)
                 write_audio(req.get("output") or "", out.T, 44100, fmt)
             else:
                 # 清唱：lead 走 RVC，back 原样按比例补回；响度与翻唱版用同一 rmsRatio / vocalGain。
                 clean = conv * gain
                 if back_mix is not None:
                     clean = clean + back_mix.mean(axis=0) * back_gain
-                peak = float(np.abs(clean).max())
-                scale = 1.0
-                if peak > 0.99:
-                    scale = 0.99 / peak
-                    clean *= scale
+                clean, scale, limit_db = _apply_clip_guard(clean, clip_mode, 44100)
+                if np.ndim(clean) > 1:
+                    clean = np.asarray(clean)[0]
                 clean_path = req.get("output") or ""
                 write_audio(clean_path, clean.T, 44100, fmt)
         except Exception:
@@ -2825,6 +2878,8 @@ def main() -> int:
             "stages": {"separate": separate_ms, "dereverb": dereverb_ms, "convert": convert_ms,
                        "mix": int((time.time() - began) * 1000) - separate_ms - dereverb_ms - convert_ms},
             "peakScale": round(scale, 3),
+            "clipMode": clip_mode,
+            "limitDb": round(limit_db, 2),
             "inputPeak": round(input_peak, 4),
             "modelSampleRate": int(conv_sr),
             "rmsRatio": round(ratio, 4),
@@ -3081,37 +3136,40 @@ def main() -> int:
                     raise ValueError("伴奏是空文件")
                 duration = total / 44100.0
 
-                def blocks():
-                    fi.seek(0)
-                    fv.seek(0)
+                def span_at(pos, n):
+                    fi.seek(pos)
+                    a = fi.read(n, dtype="float32", always_2d=True)
+                    fv.seek(pos)
+                    b = fv.read(n, dtype="float32", always_2d=True)
+                    if b.shape[0] < n:
+                        b = np.pad(b, ((0, n - b.shape[0]), (0, 0)))
+                    mono = b.mean(axis=1).astype(np.float64)
                     if fb is not None:
-                        fb.seek(0)
+                        fb.seek(pos)
+                        c = fb.read(n, dtype="float32", always_2d=True)
+                        if c.shape[0] < n:
+                            c = np.pad(c, ((0, n - c.shape[0]), (0, 0)))
+                        if c.shape[1] == 1:
+                            c = np.repeat(c, 2, axis=1)
+                        c = c[:, :2].astype(np.float64)
+                    else:
+                        c = None
+                    if muted:
+                        t = (np.arange(pos, pos + n, dtype=np.float64) + 0.5) / 44100.0
+                        gate = np.ones(n, dtype=np.float64)
+                        for start, end in muted:
+                            gate[(t >= start) & (t < end)] = 0.0
+                        mono = mono * gate
+                        if c is not None:
+                            c = c * gate[:, None]
+                    return a.astype(np.float64), mono, c
+
+                def blocks():
                     pos = 0
                     while pos < total:
                         n = min(block, total - pos)
-                        a = fi.read(n, dtype="float32", always_2d=True)
-                        b = fv.read(n, dtype="float32", always_2d=True)
-                        if b.shape[0] < n:
-                            b = np.pad(b, ((0, n - b.shape[0]), (0, 0)))
-                        mono = b.mean(axis=1).astype(np.float64)
-                        if fb is not None:
-                            c = fb.read(n, dtype="float32", always_2d=True)
-                            if c.shape[0] < n:
-                                c = np.pad(c, ((0, n - c.shape[0]), (0, 0)))
-                            if c.shape[1] == 1:
-                                c = np.repeat(c, 2, axis=1)
-                            c = c[:, :2].astype(np.float64)
-                        else:
-                            c = None
-                        if muted:
-                            t = (np.arange(pos, pos + n, dtype=np.float64) + 0.5) / 44100.0
-                            gate = np.ones(n, dtype=np.float64)
-                            for start, end in muted:
-                                gate[(t >= start) & (t < end)] = 0.0
-                            mono = mono * gate
-                            if c is not None:
-                                c = c * gate[:, None]
-                        yield pos, a.astype(np.float64), mono, c
+                        a, mono, c = span_at(pos, n)
+                        yield pos, a, mono, c
                         pos += n
 
                 def weights(pos: int, n: int):
@@ -3129,17 +3187,40 @@ def main() -> int:
                         out = out + c * bgain
                     return out * weights(pos, a.shape[0])[:, None]
 
-                # 第一遍只找峰值：先限幅再写，避免整首削波。
+                # 第一遍只找峰值：先按防削波方式处理再写，避免整首削波。
                 peak = 0.0
                 for pos, a, mono, c in blocks():
                     peak = max(peak, float(np.abs(mixed(pos, a, mono, c)).max()))
-                scale = 0.99 / peak if peak > 0.99 else 1.0
+                clip_mode = _clip_mode(req)
+                over = peak > CLIP_CEILING
+                scale = CLIP_CEILING / peak if over and clip_mode == "scale" else 1.0
+                use_limit = over and clip_mode == "limit"
 
                 os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
                 tmp = output + ".tmp.wav"
+                limit_db = 0.0
                 with sf.SoundFile(tmp, "w", samplerate=44100, channels=2, subtype="PCM_16") as sink:
-                    for pos, a, mono, c in blocks():
-                        sink.write((np.clip(mixed(pos, a, mono, c), -1.0, 1.0) * scale).astype(np.float32))
+                    if not use_limit:
+                        for pos, a, mono, c in blocks():
+                            sink.write((np.clip(mixed(pos, a, mono, c), -1.0, 1.0) * scale).astype(np.float32))
+                    else:
+                        # 峰值限幅：每块前后各留一段余量供前视/平滑使用，只写中间那一段。
+                        halo = 2048
+                        pos = 0
+                        while pos < total:
+                            n = min(block, total - pos)
+                            start = max(0, pos - halo)
+                            end = min(total, pos + n + halo)
+                            a, mono, c = span_at(start, end - start)
+                            chunk = mixed(start, a, mono, c)
+                            gain = _limit_block_gain(chunk, 44100, CLIP_CEILING)
+                            lo = pos - start
+                            mid = slice(lo, lo + n)
+                            worst = float(gain[mid].min())
+                            if worst < 1.0:
+                                limit_db = max(limit_db, float(-20.0 * np.log10(max(worst, 1e-9))))
+                            sink.write(np.clip(chunk[mid] * gain[mid][:, None], -1.0, 1.0).astype(np.float32))
+                            pos += n
                 if fmt == "wav":
                     os.replace(tmp, output)
                 else:
@@ -3159,6 +3240,8 @@ def main() -> int:
             "ms": int((time.time() - began) * 1000),
             "sampleRate": 44100,
             "peakScale": round(scale, 3),
+            "clipMode": clip_mode,
+            "limitDb": round(limit_db, 2),
             "durationSec": round(duration, 3),
             "backGain": round(bgain, 3) if back else None,
         })
@@ -3223,30 +3306,33 @@ def main() -> int:
                     raise ValueError("人声是空文件")
                 duration = total / 44100.0
 
-                def blocks():
-                    fv.seek(0)
+                def span_at(pos, n):
+                    fv.seek(pos)
+                    data = fv.read(n, dtype="float32", always_2d=True)
+                    mono = data.mean(axis=1).astype(np.float64)
                     if fb is not None:
-                        fb.seek(0)
+                        fb.seek(pos)
+                        c = fb.read(n, dtype="float32", always_2d=True)
+                        if c.shape[0] < n:
+                            c = np.pad(c, ((0, n - c.shape[0]), (0, 0)))
+                        back_mono = c.mean(axis=1).astype(np.float64)
+                    else:
+                        back_mono = None
+                    if muted:
+                        t = (np.arange(pos, pos + n, dtype=np.float64) + 0.5) / 44100.0
+                        gate = np.ones(n, dtype=np.float64)
+                        for start, end in muted:
+                            gate[(t >= start) & (t < end)] = 0.0
+                        mono = mono * gate
+                        if back_mono is not None:
+                            back_mono = back_mono * gate
+                    return mono, back_mono
+
+                def blocks():
                     pos = 0
                     while pos < total:
                         n = min(block, total - pos)
-                        data = fv.read(n, dtype="float32", always_2d=True)
-                        mono = data.mean(axis=1).astype(np.float64)
-                        if fb is not None:
-                            c = fb.read(n, dtype="float32", always_2d=True)
-                            if c.shape[0] < n:
-                                c = np.pad(c, ((0, n - c.shape[0]), (0, 0)))
-                            back_mono = c.mean(axis=1).astype(np.float64)
-                        else:
-                            back_mono = None
-                        if muted:
-                            t = (np.arange(pos, pos + n, dtype=np.float64) + 0.5) / 44100.0
-                            gate = np.ones(n, dtype=np.float64)
-                            for start, end in muted:
-                                gate[(t >= start) & (t < end)] = 0.0
-                            mono = mono * gate
-                            if back_mono is not None:
-                                back_mono = back_mono * gate
+                        mono, back_mono = span_at(pos, n)
                         yield pos, mono, back_mono
                         pos += n
 
@@ -3268,13 +3354,35 @@ def main() -> int:
                 peak = 0.0
                 for pos, mono, back_mono in blocks():
                     peak = max(peak, float(np.abs(shaped(pos, mono, back_mono)).max()))
-                scale = 0.99 / peak if peak > 0.99 else 1.0
+                clip_mode = _clip_mode(req)
+                over = peak > CLIP_CEILING
+                scale = CLIP_CEILING / peak if over and clip_mode == "scale" else 1.0
+                use_limit = over and clip_mode == "limit"
 
                 os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
                 tmp = output + ".tmp.wav"
+                limit_db = 0.0
                 with sf.SoundFile(tmp, "w", samplerate=44100, channels=1, subtype="PCM_16") as sink:
-                    for pos, mono, back_mono in blocks():
-                        sink.write(np.clip(shaped(pos, mono, back_mono) * scale, -1.0, 1.0).astype(np.float32))
+                    if not use_limit:
+                        for pos, mono, back_mono in blocks():
+                            sink.write(np.clip(shaped(pos, mono, back_mono) * scale, -1.0, 1.0).astype(np.float32))
+                    else:
+                        halo = 2048
+                        pos = 0
+                        while pos < total:
+                            n = min(block, total - pos)
+                            start = max(0, pos - halo)
+                            end = min(total, pos + n + halo)
+                            mono, back_mono = span_at(start, end - start)
+                            chunk = shaped(start, mono, back_mono)
+                            gain = _limit_block_gain(chunk, 44100, CLIP_CEILING)
+                            lo = pos - start
+                            mid = slice(lo, lo + n)
+                            worst = float(gain[mid].min())
+                            if worst < 1.0:
+                                limit_db = max(limit_db, float(-20.0 * np.log10(max(worst, 1e-9))))
+                            sink.write(np.clip(chunk[mid] * gain[mid], -1.0, 1.0).astype(np.float32))
+                            pos += n
                 if fmt == "wav":
                     os.replace(tmp, output)
                 else:
@@ -3295,6 +3403,8 @@ def main() -> int:
             "sampleRate": 44100,
             "channels": 1,
             "peakScale": round(scale, 3),
+            "clipMode": clip_mode,
+            "limitDb": round(limit_db, 2),
             "durationSec": round(duration, 3),
             "backGain": round(bgain, 3) if back else None,
         })

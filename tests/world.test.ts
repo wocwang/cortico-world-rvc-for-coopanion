@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname, parse, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Logger, ToolOutcome, WorldHost } from 'cortico/core/types.ts';
-import { RVC_DEFAULTS, configGroups, idleDelayMs } from '../src/config.ts';
+import { RVC_DEFAULTS, clipOptions, configGroups, idleDelayMs, resolveClipMode } from '../src/config.ts';
 import { RvcError, parseRequestToggles, requestTogglePayload } from '../src/engine.ts';
 import { RVC_TOOL_DECLS } from '../src/tools.ts';
 import { DERVERB_FILES, MELBAND_FILES, UVR_MODEL_FILE } from '../src/catalog.ts';
@@ -1704,6 +1704,20 @@ describe('闲置回收配置', () => {
     expect(prop?.['x-options']).toBe('rvc:format');
   });
 
+  it('防削波方式：默认峰值限幅，配置分组里有 峰值限幅 / 整体缩放 两项', () => {
+    expect(RVC_DEFAULTS.clipMode).toBe('limit');
+    const group = configGroups('zh').find((g) => g.id.endsWith(':defaults'));
+    const prop = group?.schema.properties?.['worlds.rvc.clipMode'] as
+      { type?: string; 'x-options'?: string } | undefined;
+    expect(prop?.type).toBe('string');
+    expect(prop?.['x-options']).toBe('rvc:clip');
+    expect(clipOptions('zh').map((o) => o.value)).toEqual(['limit', 'scale']);
+    expect(clipOptions('en').map((o) => o.value)).toEqual(['limit', 'scale']);
+    expect(resolveClipMode(undefined)).toBe('limit');
+    expect(resolveClipMode('scale')).toBe('scale');
+    expect(resolveClipMode('bogus', 'scale')).toBe('scale');
+  });
+
   it('桌宠点歌只在翻唱库选取：默认关，配置分组里有开关', () => {
     expect(RVC_DEFAULTS.libraryOnly).toBe(false);
     const group = configGroups('zh').find((g) => g.id.endsWith(':defaults'));
@@ -1752,13 +1766,13 @@ describe('点歌与翻唱默认值配置', () => {
 
   it('面板状态带回配置默认值', async () => {
     const { invoke } = await makeWorld({
-      singKind: 'cover', panelKind: 'clean', outputFormat: 'mp3',
+      singKind: 'cover', panelKind: 'clean', outputFormat: 'mp3', clipMode: 'scale',
       saveToLibrary: false, keepSource: false,
       pitch: 2, indexRate: 0.42, protect: 0.2,
     });
     const state = await invoke('state') as {
       defaults: {
-        singKind: string; panelKind: string; outputFormat: string;
+        singKind: string; panelKind: string; outputFormat: string; clipMode: string;
         saveToLibrary: boolean; keepSource: boolean;
         splitLead: boolean; dereverb: boolean; autoKey: boolean;
         breathGuard: boolean; highGuard: boolean; highRescue: boolean; f0OctaveFix: boolean;
@@ -1767,7 +1781,7 @@ describe('点歌与翻唱默认值配置', () => {
       };
     };
     expect(state.defaults).toEqual({
-      singKind: 'cover', panelKind: 'clean', outputFormat: 'mp3',
+      singKind: 'cover', panelKind: 'clean', outputFormat: 'mp3', clipMode: 'scale',
       saveToLibrary: false, keepSource: false,
       splitLead: false, dereverb: false, autoKey: false,
       pitchMode: 'manual', f0Method: 'rmvpe',

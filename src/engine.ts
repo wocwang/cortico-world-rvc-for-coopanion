@@ -19,7 +19,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Logger } from 'cortico/core/types.ts';
-import { chunkToggles, resolveChunkMode, type RvcChunkMode } from './config.ts';
+import { chunkToggles, resolveChunkMode, type RvcChunkMode, type RvcClipMode } from './config.ts';
 
 /** 翻唱链路里失败发生在哪一段；worker 在失败结果里回传，世界层据此写失败记录。 */
 export type RvcErrorStage = 'separate' | 'convert' | 'mix';
@@ -173,6 +173,8 @@ export interface CoverRequest extends RequestToggles {
   format: 'wav' | 'mp3';
   /** 人声增益，分贝；0 为按原人声电平混。 */
   vocalGain?: number;
+  /** 防削波方式；默认峰值限幅。 */
+  clipMode?: RvcClipMode;
   /** 长音频三态；优先于 chunk/silenceChunk。 */
   chunkMode?: RvcChunkMode;
   /** 长音频是否切片（默认切）。 */
@@ -254,6 +256,8 @@ export interface RemixRequest {
   fadeOut: number;
   /** 首次翻唱算出的 RMS 比例；冻结使用，避免局部重跑后整首电平跳变。 */
   rmsRatio: number;
+  /** 防削波方式；默认峰值限幅。 */
+  clipMode?: RvcClipMode;
   /** 静音段落：区间内人声乘 0，伴奏不动。 */
   mutedRanges?: Array<{ start: number; end: number }>;
   /** 拆主唱后留下的和声分轨；给了就按 backGain 回混。 */
@@ -277,6 +281,8 @@ export interface VocalOnlyRequest {
   back?: string;
   /** 和声线性回混比例，0..1，默认 0.4。 */
   backGain?: number;
+  /** 防削波方式；默认峰值限幅。 */
+  clipMode?: RvcClipMode;
 }
 
 export interface EncodeRequest {
@@ -368,8 +374,12 @@ export interface ConvertDone {
   sampleRate: number;
   /** 整首歌流程的分段耗时：分离 / 去混响 / 变声 / 混音（毫秒）。 */
   stages?: { separate?: number; dereverb?: number; convert?: number; mix?: number };
-  /** 混音时为了不削波整体缩小的倍率（1 表示没缩）。 */
+  /** 混音时为了不削波整体缩小的倍率（1 表示没缩；峰值限幅模式恒为 1）。 */
   peakScale?: number;
+  /** 这次混音实际用的防削波方式。 */
+  clipMode?: RvcClipMode;
+  /** 峰值限幅最多压了多少 dB（0 表示没有超限、未启用）。 */
+  limitDb?: number;
   /** 翻唱：分离人声的 16 kHz 峰值，后续区间重跑复现音量用。 */
   inputPeak?: number;
   /** 翻唱：分离后的人声活跃占比（100 ms RMS ≥ 95 分位 − 30 dB）。 */
@@ -663,6 +673,7 @@ export class RvcEngine {
       input: req.input, output: req.output, voice: req.voice ?? '',
       pitch: req.pitch, indexRate: req.indexRate, protect: req.protect,
       format: req.format, vocalGain: req.vocalGain ?? 0,
+      clipMode: req.clipMode ?? 'limit',
       sessionDir: req.sessionDir ?? '', withBgm: req.withBgm === false ? 0 : 1,
       detectAccompaniment: req.detectAccompaniment === true ? 1 : 0,
       sepModel: req.sepModel ?? 'fast', melbandModel: req.melbandModel ?? '',
@@ -708,6 +719,7 @@ export class RvcEngine {
       vocals: req.vocals, inst: req.inst, output: req.output, format: req.format,
       vocalGain: req.vocalGain, instGain: req.instGain,
       fadeIn: req.fadeIn, fadeOut: req.fadeOut, rmsRatio: req.rmsRatio,
+      clipMode: req.clipMode ?? 'limit',
       mutedRanges: req.mutedRanges ?? [],
       back: req.back ?? '', backGain: req.backGain ?? 0.4,
     }, REMIX_TIMEOUT_MS);
@@ -718,7 +730,8 @@ export class RvcEngine {
     return this.run('vocalOnly', {
       vocals: req.vocals, output: req.output, format: req.format,
       vocalGain: req.vocalGain, fadeIn: req.fadeIn, fadeOut: req.fadeOut,
-      rmsRatio: req.rmsRatio, mutedRanges: req.mutedRanges ?? [],
+      rmsRatio: req.rmsRatio, clipMode: req.clipMode ?? 'limit',
+      mutedRanges: req.mutedRanges ?? [],
       back: req.back ?? '', backGain: req.backGain ?? 0.4,
     }, REMIX_TIMEOUT_MS);
   }

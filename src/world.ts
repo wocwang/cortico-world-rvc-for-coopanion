@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, Logger, ToolDef, ToolOutcome, World, WorldHost, WorldLamp, WorldWebUiDecl } from 'cortico/core/types.ts';
-import { clampVolume, chunkToggles, configGroups, convertDefaults as configConvertDefaults, DEFAULT_PORT, effectiveChunkMode, idleDelayMs, resolveChunkMode, RVC_DEFAULTS, RVC_ID, worldLabel, type ConvertDefaults, type RvcChunkMode, type RvcConfigSection, type RvcF0Method, type RvcTier } from './config.ts';
+import { clampVolume, chunkToggles, configGroups, convertDefaults as configConvertDefaults, DEFAULT_PORT, effectiveChunkMode, idleDelayMs, resolveChunkMode, resolveClipMode, RVC_DEFAULTS, RVC_ID, worldLabel, type ConvertDefaults, type RvcChunkMode, type RvcClipMode, type RvcConfigSection, type RvcF0Method, type RvcTier } from './config.ts';
 import { DERVERB_FILES, KARAOKE_FILES, MELBAND_FILES, UVR_MODEL_FILE, type PinnedFile } from './catalog.ts';
 import { RvcEngine, RvcError, parseRequestToggles, type AutoKeyInfo, type ConvertDone, type EngineState } from './engine.ts';
 import { FileSetJob, hasFile, RvcInstaller } from './install.ts';
@@ -433,6 +433,9 @@ export class RvcWorld implements World {
   private lastCover: {
     at: number; ms: number; bytes: number; savedPath: string | null; voice: string; format: string;
     stages?: { separate?: number; convert?: number; mix?: number }; peakScale?: number;
+    /** 本次混音用的防削波方式与峰值限幅最大衰减（dB）。 */
+    clipMode?: RvcClipMode;
+    limitDb?: number;
     /** 这次翻唱留下的会话 id；没留分轨时为空。 */
     sessionId?: string;
     /** 实际用的分离档；`separatorNote` 是回退默认档的原因。 */
@@ -465,7 +468,7 @@ export class RvcWorld implements World {
     libraryError?: string;
   } | null = null;
   /** 最近一次「重新混音」的结果，面板渲染用。 */
-  private lastMix: { at: number; ms: number; bytes: number; savedPath: string | null; format: string; peakScale?: number } | null = null;
+  private lastMix: { at: number; ms: number; bytes: number; savedPath: string | null; format: string; peakScale?: number; clipMode?: RvcClipMode; limitDb?: number } | null = null;
   /** 最近一次「重跑选段」的结果，面板渲染用。 */
   private lastRange: { at: number; ms: number; bytes: number; savedPath: string | null; format: string; start: number; end: number; pitch: number; forcedFrames?: number } | null = null;
   /** 最近一次「母带」的结果，面板渲染用。 */
@@ -1101,6 +1104,7 @@ export class RvcWorld implements World {
     if (!Number.isFinite(vocalGain) || vocalGain < -12 || vocalGain > 12) {
       throw new RvcError('param', '人声增益必须在 -12..12 分贝');
     }
+    const clipMode = resolveClipMode(raw.clipMode, this.clipMode());
     if (!engine.ready()) {
       await this.ensureReady();
       if (!engine.ready()) throw new RvcError('unavailable', engine.state().detail ?? 'RVC 引擎未就绪');
@@ -1186,6 +1190,7 @@ export class RvcWorld implements World {
         protect: job.protect,
         format: outFormat,
         vocalGain,
+        clipMode,
         chunkMode,
         sessionDir: session?.dir,
         withBgm,
@@ -1271,6 +1276,7 @@ export class RvcWorld implements World {
             fadeInSec: 0,
             fadeOutSec: 0,
             peakScale: done.peakScale ?? 1,
+            clipMode: done.clipMode ?? clipMode,
             withBgm: actualWithBgm,
             ...(done.splitLead ? { backGain: done.backGain ?? backGain } : {}),
             ...(done.dereverb ? { dereverbStrength: done.dereverbStrength ?? dereverbStrength } : {}),
@@ -1316,6 +1322,7 @@ export class RvcWorld implements World {
         at, ms: done.ms, bytes: audio.length, savedPath,
         voice: job.voice || engine.state().model || '', format: outFormat,
         stages: done.stages, peakScale: done.peakScale,
+        clipMode: done.clipMode ?? clipMode, limitDb: done.limitDb,
         sessionId: session?.id,
         separator: done.separator ?? 'mdx',
         // 拆主唱回退也并进现有的 separatorNote，复用设置页已有的降级提示。
@@ -1493,13 +1500,14 @@ export class RvcWorld implements World {
     const withBgm = raw.withBgm === undefined ? result.session.mix.withBgm !== false : raw.withBgm !== false;
     const outFormat = format;
     const mixOverride = resolveRemixMix(raw, result.session);
+    const clipMode = resolveClipMode(raw.clipMode, result.session.mix.clipMode ?? this.clipMode());
     const { audio, done, path } = await this.mixSession(id, result.session, {
       format,
       vocalGainDb: clampNumber(raw.vocalGainDb, -24, 24, result.session.mix.vocalGainDb),
       instGainDb: clampNumber(raw.instGainDb, -24, 24, result.session.mix.instGainDb),
       fadeInSec: clampNumber(raw.fadeInSec, 0, 30, result.session.mix.fadeInSec),
       fadeOutSec: clampNumber(raw.fadeOutSec, 0, 30, result.session.mix.fadeOutSec),
-      withBgm,
+      withBgm, clipMode,
       ...mixOverride,
     }, true);
     this.lastCover = {
@@ -1507,6 +1515,7 @@ export class RvcWorld implements World {
       voice: result.session.engine.voice, format: outFormat,
       stages: { convert: result.done.ms, mix: done.ms },
       peakScale: done.peakScale,
+      clipMode: done.clipMode ?? clipMode, limitDb: done.limitDb,
       sessionId: id,
       ...(result.session.stems.back
         ? { splitLead: true, backGain: result.session.mix.backGain }
@@ -1543,12 +1552,14 @@ export class RvcWorld implements World {
       if (!engine.ready()) throw new RvcError('unavailable', engine.state().detail ?? 'RVC 引擎未就绪');
     }
 
+    const clipMode = resolveClipMode(raw.clipMode, session.mix.clipMode ?? this.clipMode());
     const { audio, done, path } = await this.mixSession(id, session, {
-      format, vocalGainDb, instGainDb, fadeInSec, fadeOutSec, withBgm, ...mixOverride,
+      format, vocalGainDb, instGainDb, fadeInSec, fadeOutSec, withBgm, clipMode, ...mixOverride,
     }, true);
     this.lastMix = {
       at: Date.now(), ms: done.ms, bytes: audio.length, savedPath: path,
       format, peakScale: done.peakScale,
+      clipMode: done.clipMode ?? clipMode, limitDb: done.limitDb,
     };
     this.log?.info('RVC 重新混音完成', { id, format, ms: done.ms });
     return { $binary: { mime: format === 'wav' ? 'audio/wav' : 'audio/mpeg', base64: audio.toString('base64') } };
@@ -1564,6 +1575,8 @@ export class RvcWorld implements World {
     opts: {
       format: 'wav' | 'mp3'; vocalGainDb: number; instGainDb: number;
       fadeInSec: number; fadeOutSec: number; withBgm: boolean;
+      /** 防削波方式：峰值限幅 / 整体缩放。 */
+      clipMode: RvcClipMode;
       /** 本次重新混音请求里带的覆盖值；没带就沿用会话里冻结的值。 */
       backGain?: number; dereverbStrength?: number;
     },
@@ -1606,6 +1619,7 @@ export class RvcWorld implements World {
       vocalGain: opts.vocalGainDb, instGain: opts.instGainDb,
       fadeIn: opts.fadeInSec, fadeOut: opts.fadeOutSec,
       rmsRatio: session.mix.rmsRatio,
+      clipMode: opts.clipMode,
       mutedRanges: mutedRanges(session.segments),
       back, backGain,
     }) : await engine.vocalOnly({
@@ -1613,6 +1627,7 @@ export class RvcWorld implements World {
       vocalGain: opts.vocalGainDb,
       fadeIn: opts.fadeInSec, fadeOut: opts.fadeOutSec,
       rmsRatio: session.mix.rmsRatio,
+      clipMode: opts.clipMode,
       mutedRanges: mutedRanges(session.segments),
       back, backGain,
     });
@@ -1622,7 +1637,7 @@ export class RvcWorld implements World {
         ...session.mix,
         vocalGainDb: opts.vocalGainDb, instGainDb: opts.instGainDb,
         fadeInSec: opts.fadeInSec, fadeOutSec: opts.fadeOutSec,
-        peakScale: done.peakScale ?? 1, withBgm: opts.withBgm,
+        peakScale: done.peakScale ?? 1, clipMode: done.clipMode ?? opts.clipMode, withBgm: opts.withBgm,
         ...(opts.backGain !== undefined && session.stems.back ? { backGain: opts.backGain } : {}),
         ...(opts.dereverbStrength !== undefined ? { dereverbStrength: opts.dereverbStrength } : {}),
       };
@@ -1691,6 +1706,7 @@ export class RvcWorld implements World {
       fadeInSec: result.session.mix.fadeInSec,
       fadeOutSec: result.session.mix.fadeOutSec,
       withBgm,
+      clipMode: resolveClipMode(raw.clipMode, result.session.mix.clipMode ?? this.clipMode()),
     }, true);
     this.lastRange = {
       at: Date.now(), ms: result.done.ms + done.ms, bytes: audio.length, savedPath: path,
@@ -1729,6 +1745,7 @@ export class RvcWorld implements World {
       fadeInSec: clampNumber(raw.fadeInSec, 0, 30, session.mix.fadeInSec),
       fadeOutSec: clampNumber(raw.fadeOutSec, 0, 30, session.mix.fadeOutSec),
       withBgm,
+      clipMode: resolveClipMode(raw.clipMode, session.mix.clipMode ?? this.clipMode()),
       ...(raw.backGain === undefined ? {} : { backGain: clampNumber(raw.backGain, 0, 1, session.mix.backGain ?? 0.4) }),
     }, false);
     // 只回选区：整首混音仍按会话走（保证衔接/响度一致），但 IPC 里只带这一小段。
@@ -2104,6 +2121,7 @@ export class RvcWorld implements World {
       fadeInSec: session.mix.fadeInSec,
       fadeOutSec: session.mix.fadeOutSec,
       withBgm: session.mix.withBgm !== false,
+      clipMode: session.mix.clipMode ?? this.clipMode(),
     }, true);
     this.lastRange = {
       at: Date.now(), ms: modelMs + done.ms, bytes: audio.length, savedPath: path,
@@ -2150,6 +2168,7 @@ export class RvcWorld implements World {
       fadeInSec: session.mix.fadeInSec,
       fadeOutSec: session.mix.fadeOutSec,
       withBgm: session.mix.withBgm !== false,
+      clipMode: session.mix.clipMode ?? this.clipMode(),
     }, true);
     this.lastRange = {
       at: Date.now(), ms: done.ms, bytes: audio.length, savedPath: path,
@@ -3712,6 +3731,11 @@ export class RvcWorld implements World {
     return this.opts.cfg.outputFormat === 'mp3' ? 'mp3' : 'wav';
   }
 
+  /** 默认防削波方式；老配置没有这个字段时按峰值限幅。 */
+  private clipMode(): RvcClipMode {
+    return this.opts.cfg.clipMode === 'scale' ? 'scale' : 'limit';
+  }
+
   /** 翻唱完成后默认是否入库；老配置没有这个字段时保持旧行为（入库）。 */
   private saveToLibraryByDefault(): boolean {
     return this.opts.cfg.saveToLibrary !== false;
@@ -3769,6 +3793,7 @@ export class RvcWorld implements World {
         singKind: this.singKind(),
         panelKind: this.panelKind(),
         outputFormat: this.outputFormat(),
+        clipMode: this.clipMode(),
         // 翻唱页「高级参数」与主表单复选的初始状态：上次拨过的选择优先，没存过才等于配置值。
         autoKey: this.opts.cfg.autoKey === true,
         f0Method: this.opts.cfg.f0Method === 'sw2' ? 'sw2' : 'rmvpe',

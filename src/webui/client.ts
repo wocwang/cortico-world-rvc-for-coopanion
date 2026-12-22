@@ -52,6 +52,29 @@ function protectValue(input: string | number): number {
   return Number.isFinite(n) ? Math.min(1, Math.max(0, n / 100)) : 0.33;
 }
 
+let enginePopupEl: HTMLDivElement | null = null;
+let enginePopupTimer = 0;
+
+/** 引擎未就绪时点按钮弹出的居中浮层小窗，像弹窗一样，不挡操作、自动淡出。 */
+function showEngineStartingPopup(text: string): void {
+  enginePopupEl?.remove();
+  window.clearTimeout(enginePopupTimer);
+  const el = document.createElement('div');
+  el.className = 'rvc-popup';
+  el.setAttribute('role', 'status');
+  el.setAttribute('aria-live', 'polite');
+  el.textContent = text;
+  document.body.append(el);
+  enginePopupEl = el;
+  enginePopupTimer = window.setTimeout(() => {
+    el.classList.add('is-leaving');
+    window.setTimeout(() => {
+      el.remove();
+      if (enginePopupEl === el) enginePopupEl = null;
+    }, 220);
+  }, 1500);
+}
+
 interface JobState {
   phase: 'absent' | 'working' | 'ready' | 'error';
   done?: number;
@@ -69,6 +92,8 @@ interface ConvertDone {
 interface CoverDone extends ConvertDone {
   stages?: { separate?: number; dereverb?: number; convert?: number; mix?: number };
   peakScale?: number;
+  clipMode?: 'limit' | 'scale';
+  limitDb?: number;
   sessionId?: string;
   /** 这次实际用的分离档：`mel_band` 为高质量，`mdx` 为默认。 */
   separator?: 'mel_band' | 'mdx';
@@ -140,6 +165,8 @@ interface MixDone {
   savedPath: string | null;
   format: string;
   peakScale?: number;
+  clipMode?: 'limit' | 'scale';
+  limitDb?: number;
 }
 interface RangeDone {
   at: number;
@@ -182,6 +209,7 @@ interface SessionMix {
   fadeInSec: number;
   fadeOutSec: number;
   peakScale: number;
+  clipMode?: 'limit' | 'scale';
   withBgm?: boolean;
   backGain?: number;
   dereverbStrength?: number;
@@ -324,6 +352,7 @@ interface PanelState {
     singKind: 'clean' | 'cover';
     panelKind: 'clean' | 'cover';
     outputFormat?: 'wav' | 'mp3';
+    clipMode?: 'limit' | 'scale';
     saveToLibrary: boolean;
     keepSource: boolean;
     /** 上次成功用过的推理参数；老版本 World 可能没有这三项。 */
@@ -949,17 +978,24 @@ const convertPanel: WebUiPanel = {
           s.defaults.protect ?? 0.33,
         );
       }
-      convertBtn.disabled = !s.ready || s.job?.phase === 'working';
+      convertBtn.disabled = s.job?.phase === 'working';
       if (!s.ready && s.detail) msg.textContent = s.detail;
     }
 
     let tookResult = false;
 
+    /** 引擎没开也能点：弹出「正在启动引擎」并拉起引擎，后面的请求会等它就绪。 */
+    function startEngineIfNeeded(): void {
+      if (state?.ready) return;
+      showEngineStartingPopup(t.engineStarting);
+      void ctx.invoke('start').catch(() => undefined);
+    }
+
     async function run(): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
       if (!file) { msg.textContent = t.pickFileFirst; msg.classList.add('bad'); return; }
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
+      startEngineIfNeeded();
       tookResult = false;
       msg.textContent = t.converting;
       convertBtn.disabled = true;
@@ -977,7 +1013,7 @@ const convertPanel: WebUiPanel = {
       } catch (err) {
         msg.textContent = errText(err);
         msg.classList.add('bad');
-        convertBtn.disabled = !state?.ready;
+        convertBtn.disabled = state?.job?.phase === 'working';
       }
     }
 
@@ -1169,6 +1205,10 @@ const coverPanel: WebUiPanel = {
     const fadeIn = slider(t.fadeIn, 0, 10, 0.5);
     const fadeOut = slider(t.fadeOut, 0, 10, 0.5);
     const mixFormat = ui.select({ value: 'wav', options: [{ value: 'wav' }, { value: 'mp3' }] });
+    const clipMode = ui.select({
+      value: 'limit',
+      options: [{ value: 'limit', label: t.clipLimit }, { value: 'scale', label: t.clipScale }],
+    });
     const bgmMode = ui.select({
       value: 'bgm',
       options: [{ value: 'bgm', label: t.bgmWith }, { value: 'clean', label: t.bgmWithout }],
@@ -1248,7 +1288,7 @@ const coverPanel: WebUiPanel = {
     }
     pitchMode.addEventListener('change', persistCoverToggles);
     const mixKnobs = ui.h('div', 'rvc-grid');
-    mixKnobs.append(vocalGainDb.field, instGainDb.field, fadeIn.field, fadeOut.field, ui.field(t.format, mixFormat));
+    mixKnobs.append(vocalGainDb.field, instGainDb.field, fadeIn.field, fadeOut.field, ui.field(t.clipMode, clipMode), ui.field(t.format, mixFormat));
 
     const coverBtn = ui.button(t.cover, { variant: 'primary', size: 'sm', onClick: () => void onCoverClick() });
     const acts = ui.actions();
@@ -1857,7 +1897,7 @@ const coverPanel: WebUiPanel = {
     for (const el of [pitch, indexRate, protect, vocalGainDb.input, instGainDb.input, fadeIn.input, fadeOut.input]) {
       el.addEventListener('input', updateCoverButton);
     }
-    for (const el of [chunk, voiceSelect, mixFormat]) el.addEventListener('change', updateCoverButton);
+    for (const el of [chunk, voiceSelect, mixFormat, clipMode]) el.addEventListener('change', updateCoverButton);
 
     /** 一条 0..N 的滑杆，右侧显示当前值；`format` 可把内部值换成更易读的读数。 */
     function slider(
@@ -1923,6 +1963,7 @@ const coverPanel: WebUiPanel = {
         fadeInSec: Number(fadeIn.input.value),
         fadeOutSec: Number(fadeOut.input.value),
         format: mixFormat.value,
+        clipMode: clipMode.value,
         withBgm: bgmMode.value !== 'clean',
         backGain: Number(backGain.input.value),
         dereverbStrength: Number(dereverbStrength.input.value),
@@ -1953,6 +1994,7 @@ const coverPanel: WebUiPanel = {
         fadeInSec: session.mix.fadeInSec,
         fadeOutSec: session.mix.fadeOutSec,
         format: lastFormatOf(session),
+        clipMode: session.mix.clipMode ?? state?.defaults?.clipMode ?? 'limit',
         withBgm: session.mix.withBgm !== false,
         backGain: session.mix.backGain ?? state?.defaults?.backGain ?? 0.4,
         dereverbStrength: session.mix.dereverbStrength ?? state?.defaults?.dereverbStrength ?? 0.6,
@@ -2126,6 +2168,13 @@ const coverPanel: WebUiPanel = {
       }
     }
 
+    /** 引擎没开也能点：弹出「正在启动引擎」并拉起引擎，后面的请求会等它就绪。 */
+    function startEngineIfNeeded(): void {
+      if (state?.ready) return;
+      showEngineStartingPopup(t.engineStarting);
+      void ctx.invoke('start').catch(() => undefined);
+    }
+
     /** 主按钮在「开始翻唱 / 重新翻唱 / 重新混音 / 重新翻唱混音」之间切换，并说明本次会做什么。 */
     function updateCoverButton(): void {
       const action = actionOf();
@@ -2148,8 +2197,8 @@ const coverPanel: WebUiPanel = {
               : dirty.mix ? t.coverDirtyMix
                 : '';
       const busy = state?.job?.phase === 'working';
-      coverBtn.disabled = busy || !state?.ready || (action === 'cover' && !state?.uvr5) || needSource;
-      biliBtn.disabled = busy || !state?.ready || !state?.uvr5;
+      coverBtn.disabled = busy || (action === 'cover' && !state?.uvr5) || needSource;
+      biliBtn.disabled = busy || !state?.uvr5;
       biliQuery.disabled = busy;
       biliKind.disabled = busy;
       // 和声只在拆主唱时有意义；去混响强度在关闭时无效，且纯重混路径不参与。
@@ -2241,8 +2290,8 @@ const coverPanel: WebUiPanel = {
       biliLine.classList.remove('bad');
       const query = biliQuery.value.trim();
       if (!query) { msg.textContent = t.biliNeedSong; msg.classList.add('bad'); return; }
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!state?.uvr5) { msg.textContent = t.coverNeedsUvr; msg.classList.add('bad'); return; }
+      startEngineIfNeeded();
       biliCandidates.textContent = '';
       let picked = chosen;
       if (!picked) {
@@ -2286,6 +2335,7 @@ const coverPanel: WebUiPanel = {
           protect: params.protect,
           vocalGain: params.vocalGainDb,
           format: params.format,
+          clipMode: params.clipMode,
           chunkMode: params.chunkMode,
           keepSource: keepSource.checked,
           toLibrary: toLibrary.checked,
@@ -2862,7 +2912,7 @@ const coverPanel: WebUiPanel = {
         (item) => item.kind === 'range' && item.backup && item.reverted !== true,
       );
       lastRangeSegId = revertible.length ? revertible[revertible.length - 1].id : '';
-      rangeRevertBtn.disabled = !lastRangeSegId || !state?.ready;
+      rangeRevertBtn.disabled = !lastRangeSegId;
       renderRangeHistory(session, state?.job?.phase === 'working');
       // 先定 selectedId 再刷音源，避免轮询时控件还停在上一个会话。
       bindSource();
@@ -2883,6 +2933,7 @@ const coverPanel: WebUiPanel = {
         setSlider(backGain, session.mix.backGain ?? state?.defaults?.backGain ?? 0.4);
         setSlider(dereverbStrength, session.mix.dereverbStrength ?? state?.defaults?.dereverbStrength ?? 0.6);
         mixFormat.value = lastFormatOf(session);
+        clipMode.value = session.mix.clipMode ?? (state?.defaults?.clipMode === 'scale' ? 'scale' : 'limit');
         bgmMode.value = session.mix.withBgm === false ? 'clean' : 'bgm';
         applied = appliedFromSession(session);
         mixKey = `${session.id}:${JSON.stringify(session.mix)}`;
@@ -2898,6 +2949,7 @@ const coverPanel: WebUiPanel = {
           setSlider(fadeOut, session.mix.fadeOutSec);
           setSlider(backGain, session.mix.backGain ?? state?.defaults?.backGain ?? 0.4);
           setSlider(dereverbStrength, session.mix.dereverbStrength ?? state?.defaults?.dereverbStrength ?? 0.6);
+          clipMode.value = session.mix.clipMode ?? (state?.defaults?.clipMode === 'scale' ? 'scale' : 'limit');
           bgmMode.value = session.mix.withBgm === false ? 'clean' : 'bgm';
         }
       }
@@ -2981,13 +3033,14 @@ const coverPanel: WebUiPanel = {
       fadeIn.input.disabled = busy || !session;
       fadeOut.input.disabled = busy || !session;
       mixFormat.disabled = busy || !session;
-      rangePitch.disabled = busy || !session || !state?.ready;
-      rangeIndex.disabled = busy || !session || !state?.ready;
-      rangeProtect.disabled = busy || !session || !state?.ready;
-      rerunRangeBtn.disabled = busy || !session || !state?.ready;
-      auditionBtn.disabled = busy || !session || !state?.ready;
-      f0Btn.disabled = busy || !session || !state?.ready;
-      f0EditBtn.disabled = busy || !session || !state?.ready || !(editSaved || editDirty);
+      clipMode.disabled = busy || !session;
+      rangePitch.disabled = busy || !session;
+      rangeIndex.disabled = busy || !session;
+      rangeProtect.disabled = busy || !session;
+      rerunRangeBtn.disabled = busy || !session;
+      auditionBtn.disabled = busy || !session;
+      f0Btn.disabled = busy || !session;
+      f0EditBtn.disabled = busy || !session || !(editSaved || editDirty);
       const editDisabled = busy || !session || !state?.ready || !editF0;
       noteSelect.disabled = editDisabled;
       editCenter.input.disabled = editDisabled;
@@ -3010,7 +3063,7 @@ const coverPanel: WebUiPanel = {
       voiceSelect.disabled = busy;
       masterPreset.disabled = busy || !session;
       masterFormat.disabled = busy || !session;
-      masterBtn.disabled = busy || !session || !state?.ready || !session.outputs.length;
+      masterBtn.disabled = busy || !session || !session.outputs.length;
       deleteBtn.disabled = busy || !session;
       cleanupBtn.disabled = busy;
       if (!selectedId) {
@@ -3087,7 +3140,7 @@ const coverPanel: WebUiPanel = {
           size: 'sm', onClick: () => void revertRangesToEntry(segment.id),
         });
         to.title = t.rangeHistoryRevertToHint;
-        const canRestore = Boolean(segment.backup) && !busy && Boolean(state?.ready);
+        const canRestore = Boolean(segment.backup) && !busy;
         one.disabled = !canRestore;
         to.disabled = !canRestore;
         const acts = ui.actions();
@@ -3109,7 +3162,7 @@ const coverPanel: WebUiPanel = {
       if (key === segKey && !force) {
         // 数据没变，只同步禁用状态（引擎就绪、任务进行中会变）。
         for (const el of Array.from(segmentList.querySelectorAll<HTMLButtonElement>('button[data-need-model]'))) {
-          el.disabled = busy || !state?.ready;
+          el.disabled = busy;
         }
         return;
       }
@@ -3181,9 +3234,9 @@ const coverPanel: WebUiPanel = {
         const row = ui.h('div', 'rvc-seg');
         row.append(head, rowKnobs, rowActs, status);
         segmentList.append(row);
-        redoBtn.disabled = busy || !state?.ready;
-        revertBtn.disabled = busy || !state?.ready;
-        auditionBtn.disabled = busy || !state?.ready;
+        redoBtn.disabled = busy;
+        revertBtn.disabled = busy;
+        auditionBtn.disabled = busy;
         muteBtn.disabled = busy;
         cutBtn.disabled = busy;
         mergeBtn.disabled = busy;
@@ -3394,10 +3447,10 @@ const coverPanel: WebUiPanel = {
       rangeF0.disabled = false;
       rangeTrackerLine.textContent = hasCurve ? t.f0TrackerCurveHint : t.f0TrackerHint;
       // 「导出编辑曲线」只在真的编辑过时可用；编辑/还原后立即生效，不等下一次轮询。
-      f0EditBtn.disabled = !(selectedId && state?.ready && state?.job?.phase !== 'working' && hasCurve);
+      f0EditBtn.disabled = !(selectedId && state?.job?.phase !== 'working' && hasCurve);
       f0EditBtn.title = hasCurve ? t.exportF0EditHint : t.exportF0EditNone;
       // 撤回/还原会立即改动脏标记；这里同步还原按钮与保存状态，避免要等下一次轮询。
-      const locked = state?.job?.phase === 'working' || !state?.ready || !selectedId || !has;
+      const locked = state?.job?.phase === 'working' || !selectedId || !has;
       editResetBtn.disabled = locked || (!editSaved && !editDirty);
       syncUndoBtn();
       refreshSaveStatus();
@@ -3410,7 +3463,7 @@ const coverPanel: WebUiPanel = {
     function syncRestoreSelectionBtn(): void {
       const busy = state?.job?.phase === 'working';
       const hasSel = hasWaveSelection();
-      restoreSelBtn.disabled = !(selectedId && state?.ready && editF0 && editBase && !busy && hasSel);
+      restoreSelBtn.disabled = !(selectedId && editF0 && editBase && !busy && hasSel);
       restoreSelBtn.title = hasSel ? t.pitchRestoreHint : t.pitchRestoreNeedSelection;
     }
 
@@ -3781,11 +3834,7 @@ const coverPanel: WebUiPanel = {
       msg.textContent = '';
       msg.classList.remove('bad');
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
-      if ((method === 'segmentRedo' || method === 'segmentRevert') && !state?.ready) {
-        msg.textContent = t.notReady;
-        msg.classList.add('bad');
-        return;
-      }
+      if (method === 'segmentRedo' || method === 'segmentRevert') startEngineIfNeeded();
       const payload: Record<string, unknown> = { segmentId: segment.id, format: mixFormat.value, ...extra };
       if (method === 'segmentCut') {
         // 选区中点落在段落内就切在那里，否则切段落中点。
@@ -3859,6 +3908,7 @@ const coverPanel: WebUiPanel = {
           mixFormat.value = s.defaults.outputFormat;
           masterFormat.value = s.defaults.outputFormat;
         }
+        clipMode.value = s.defaults.clipMode === 'scale' ? 'scale' : 'limit';
         pitch.value = String(s.defaults.pitch ?? 0);
         indexRate.value = String(s.defaults.indexRate ?? 0.3);
         protect.value = String(protectPercent(s.defaults.protect));
@@ -3924,8 +3974,8 @@ const coverPanel: WebUiPanel = {
       msg.textContent = '';
       msg.classList.remove('bad');
       if (!pickedPath) { msg.textContent = t.pickFileFirst; msg.classList.add('bad'); return; }
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!state?.uvr5) { msg.textContent = t.coverNeedsUvr; msg.classList.add('bad'); return; }
+      startEngineIfNeeded();
       settledKey = '';
       msg.textContent = t.covering;
       pendingApplied = currentParams();
@@ -3940,6 +3990,7 @@ const coverPanel: WebUiPanel = {
           protect: protectValue(protect.value),
           vocalGain: Number(vocalGainDb.input.value),
           format: mixFormat.value,
+          clipMode: clipMode.value,
           chunkMode: chunk.value as RvcChunkMode,
           keepSource: keepSource.checked,
           toLibrary: toLibrary.checked,
@@ -3966,7 +4017,6 @@ const coverPanel: WebUiPanel = {
     async function rerunCover(): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
       const summary = summaries.find((s) => s.id === selectedId);
       if (!summary?.source) {
@@ -3979,6 +4029,7 @@ const coverPanel: WebUiPanel = {
       msg.textContent = t.covering;
       pendingApplied = currentParams();
       coverBtn.disabled = true;
+      startEngineIfNeeded();
       try {
         await ctx.invoke('coverRerun', [selectedId, { ...pendingApplied, f0Edit: editSaved }]);
       } catch (err) {
@@ -3992,13 +4043,13 @@ const coverPanel: WebUiPanel = {
     async function runRemix(): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
       settledKey = '';
       mixLine.textContent = '';
       msg.textContent = t.remixing;
       pendingApplied = currentParams();
       coverBtn.disabled = true;
+      startEngineIfNeeded();
       try {
         await ctx.invoke('remix', [selectedId, {
           vocalGainDb: Number(vocalGainDb.input.value),
@@ -4006,6 +4057,7 @@ const coverPanel: WebUiPanel = {
           fadeInSec: Number(fadeIn.input.value),
           fadeOutSec: Number(fadeOut.input.value),
           format: mixFormat.value,
+          clipMode: clipMode.value,
           withBgm: bgmMode.value !== 'clean',
           backGain: Number(backGain.input.value),
           dereverbStrength: Number(dereverbStrength.input.value),
@@ -4481,8 +4533,8 @@ const coverPanel: WebUiPanel = {
     async function revertRangeEntry(segmentId: string): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
+      startEngineIfNeeded();
       settledKey = '';
       mixLine.textContent = '';
       msg.textContent = t.rangeRevert;
@@ -4498,8 +4550,8 @@ const coverPanel: WebUiPanel = {
     async function revertRangesToEntry(segmentId: string): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
+      startEngineIfNeeded();
       settledKey = '';
       mixLine.textContent = '';
       msg.textContent = t.rangeHistoryRevertingTo;
@@ -4515,9 +4567,9 @@ const coverPanel: WebUiPanel = {
     async function revertLastRange(): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
       if (!lastRangeSegId) { msg.textContent = t.rangeRevertNone; msg.classList.add('bad'); return; }
+      startEngineIfNeeded();
       settledKey = '';
       mixLine.textContent = '';
       msg.textContent = t.rangeRevert;
@@ -4537,9 +4589,9 @@ const coverPanel: WebUiPanel = {
     async function runRange(): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
       if (!peaks || selEnd - selStart < 0.05) { msg.textContent = t.rangeSelectFirst; msg.classList.add('bad'); return; }
+      startEngineIfNeeded();
       const noRetrack = rangeF0.value === 'none';
       if (noRetrack && !(editSaved || editDirty)) {
         msg.textContent = t.f0TrackerNoCurve;
@@ -4558,7 +4610,7 @@ const coverPanel: WebUiPanel = {
           if (editSaver.status === 'failed') {
             msg.textContent = t.pitchSaveFailedHint;
             msg.classList.add('bad');
-            rerunRangeBtn.disabled = !state?.ready;
+            rerunRangeBtn.disabled = !selectedId;
             return;
           }
         }
@@ -4582,7 +4634,7 @@ const coverPanel: WebUiPanel = {
       } catch (err) {
         msg.textContent = errText(err);
         msg.classList.add('bad');
-        rerunRangeBtn.disabled = !state?.ready;
+        rerunRangeBtn.disabled = !selectedId;
       }
     }
 
@@ -4659,6 +4711,7 @@ const coverPanel: WebUiPanel = {
         fadeOutSec: Number(fadeOut.input.value),
         backGain: Number(backGain.input.value),
         format: 'wav',
+        clipMode: clipMode.value,
       }]);
       if (url) URL.revokeObjectURL(url);
       url = URL.createObjectURL(blob);
@@ -4674,9 +4727,9 @@ const coverPanel: WebUiPanel = {
     async function auditionRange(): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
       if (!peaks || selEnd - selStart < 0.05) { msg.textContent = t.rangeSelectFirst; msg.classList.add('bad'); return; }
+      startEngineIfNeeded();
       const from = selStart;
       const to = selEnd;
       auditionBtn.disabled = true;
@@ -4686,7 +4739,7 @@ const coverPanel: WebUiPanel = {
         msg.textContent = errText(err);
         msg.classList.add('bad');
       } finally {
-        auditionBtn.disabled = !(state?.ready && selectedId);
+        auditionBtn.disabled = !selectedId;
       }
     }
 
@@ -4694,8 +4747,8 @@ const coverPanel: WebUiPanel = {
     async function auditionSegment(segment: RefineSession['segments'][number]): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
+      startEngineIfNeeded();
       const { from, to } = segmentWindow(segment.start, segment.end, peaks?.durationSec ?? 0);
       // 选区跟着这一段走，波形高亮与 A/B 循环都落到同一个窗口。
       selStart = from;
@@ -4718,8 +4771,8 @@ const coverPanel: WebUiPanel = {
     async function exportF0(): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
+      startEngineIfNeeded();
       msg.textContent = t.f0Running;
       f0Btn.disabled = true;
       try {
@@ -4736,7 +4789,7 @@ const coverPanel: WebUiPanel = {
         msg.textContent = errText(err);
         msg.classList.add('bad');
       } finally {
-        f0Btn.disabled = !(state?.ready && selectedId);
+        f0Btn.disabled = !selectedId;
       }
     }
 
@@ -4744,7 +4797,6 @@ const coverPanel: WebUiPanel = {
     async function exportF0Edit(): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
       if (!(editSaved || editDirty)) { msg.textContent = t.exportF0EditNone; msg.classList.add('bad'); return; }
       f0EditBtn.disabled = true;
@@ -4768,7 +4820,7 @@ const coverPanel: WebUiPanel = {
         msg.textContent = errText(err);
         msg.classList.add('bad');
       } finally {
-        f0EditBtn.disabled = !(state?.ready && selectedId && (editSaved || editDirty));
+        f0EditBtn.disabled = !(selectedId && (editSaved || editDirty));
       }
     }
 
@@ -4785,8 +4837,8 @@ const coverPanel: WebUiPanel = {
     async function runMaster(): Promise<void> {
       msg.textContent = '';
       msg.classList.remove('bad');
-      if (!state?.ready) { msg.textContent = t.notReady; msg.classList.add('bad'); return; }
       if (!selectedId) { msg.textContent = t.noSession; msg.classList.add('bad'); return; }
+      startEngineIfNeeded();
       settledKey = '';
       masterLine.textContent = '';
       msg.textContent = t.mastering;
@@ -4800,8 +4852,18 @@ const coverPanel: WebUiPanel = {
         msg.textContent = errText(err);
         msg.classList.add('bad');
       } finally {
-        masterBtn.disabled = !(state?.ready && selectedId);
+        masterBtn.disabled = !selectedId;
       }
+    }
+
+    /** 混音结果的防削波提示：限幅报最大衰减，整体缩放报「已整体调低」。 */
+    function clipNote(done: { clipMode?: string; limitDb?: number; peakScale?: number } | null | undefined): string {
+      if (!done) return '';
+      if (done.clipMode === 'limit') {
+        return typeof done.limitDb === 'number' && done.limitDb > 0.05 ? t.peakLimited(done.limitDb.toFixed(1)) : '';
+      }
+      // 老版本 World 不带 clipMode，按整体缩放的老提示处理。
+      return done.peakScale !== undefined && done.peakScale < 1 ? t.peakScaled : '';
     }
 
     async function settle(s: PanelState): Promise<void> {
@@ -4882,8 +4944,9 @@ const coverPanel: WebUiPanel = {
         dl.href = url;
         dl.download = `remix.${done?.format ?? mixFormat.value}`;
         dl.hidden = false;
+        const note = clipNote(done);
         mixLine.textContent = done
-          ? t.remixDone(ui.fmt.duration(done.ms), ui.fmt.bytes(done.bytes), done.savedPath ?? r.savedPath ?? '')
+          ? `${t.remixDone(ui.fmt.duration(done.ms), ui.fmt.bytes(done.bytes), done.savedPath ?? r.savedPath ?? '')}${note ? ` · ${note}` : ''}`
           : '';
         return;
       }
@@ -4929,7 +4992,7 @@ const coverPanel: WebUiPanel = {
           done.autoKey?.note ? t.autoKeyFailed(done.autoKey.note) : '',
           done.dereverb ? t.dereverbUsed(done.dereverbStrength ?? 0.6, ui.fmt.duration(done.dereverbMs ?? 0)) : '',
           done.dereverbNote ? t.dereverbFallback(done.dereverbNote) : '',
-          done.peakScale !== undefined && done.peakScale < 1 ? t.peakScaled : '',
+          clipNote(done),
           done.library ? (done.library.duplicate
             ? t.libraryDuplicate(done.library.title)
             : t.libraryAutoSaved(done.library.title)) : '',

@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 const client = readFileSync(fileURLToPath(new URL('../src/webui/client.ts', import.meta.url)), 'utf8');
 const text = readFileSync(fileURLToPath(new URL('../src/webui/text.ts', import.meta.url)), 'utf8');
 const world = readFileSync(fileURLToPath(new URL('../src/world.ts', import.meta.url)), 'utf8');
+const style = readFileSync(fileURLToPath(new URL('../src/webui/style.css', import.meta.url)), 'utf8');
 
 /** 截出某个函数体，避免整份 client.ts 里的其它调用干扰断言。 */
 function functionBlock(name: string): string {
@@ -14,6 +15,37 @@ function functionBlock(name: string): string {
   expect(end).toBeGreaterThan(start);
   return client.slice(start, end);
 }
+
+describe('引擎未开启时按钮可点并弹「正在启动引擎」', () => {
+  it('B 站搜索 / 开始翻唱 / 转换按钮不再因引擎未就绪而置灰', () => {
+    expect(client).toContain("coverBtn.disabled = busy || (action === 'cover' && !state?.uvr5) || needSource;");
+    expect(client).toContain('biliBtn.disabled = busy || !state?.uvr5;');
+    expect(client).toContain("convertBtn.disabled = s.job?.phase === 'working';");
+    expect(client).toContain('rerunRangeBtn.disabled = busy || !session;');
+    expect(client).toContain('auditionBtn.disabled = busy || !session;');
+    expect(client).toContain('masterBtn.disabled = busy || !session || !session.outputs.length;');
+    expect(client).not.toContain('t.notReady');
+  });
+
+  it('点击时弹浮层小窗并主动拉起引擎，后续动作等它就绪', () => {
+    expect(client).toContain('function startEngineIfNeeded(): void {');
+    expect(client).toContain('if (state?.ready) return;');
+    expect(client).toContain('showEngineStartingPopup(t.engineStarting);');
+    expect(client).toContain("void ctx.invoke('start').catch(() => undefined);");
+    expect(client).toContain('startEngineIfNeeded();');
+    expect(text).toContain("engineStarting: '正在启动引擎'");
+    expect(text).toContain("engineStarting: 'Starting the engine'");
+  });
+
+  it('小提示做成居中浮层小窗（类似弹窗），自动淡出且不拦点击', () => {
+    expect(client).toContain("el.className = 'rvc-popup';");
+    expect(client).toContain("el.setAttribute('role', 'status');");
+    expect(style).toContain('.rvc-popup {');
+    expect(style).toContain('position: fixed;');
+    expect(style).toContain('pointer-events: none;');
+    expect(style).toContain('animation: rvc-popup-in');
+  });
+});
 
 describe('结果编辑选择会话后的跳转', () => {
   it('会话下拉不滚动，只刷新结果编辑数据', () => {
@@ -96,8 +128,8 @@ describe('导出音高拆成两个入口', () => {
   });
 
   it('没有编辑过时禁用编辑曲线导出，生成基线时明确提示', () => {
-    expect(client).toContain("f0EditBtn.disabled = busy || !session || !state?.ready || !(editSaved || editDirty);");
-    expect(client).toContain("f0EditBtn.disabled = !(selectedId && state?.ready && state?.job?.phase !== 'working' && hasCurve);");
+    expect(client).toContain("f0EditBtn.disabled = busy || !session || !(editSaved || editDirty);");
+    expect(client).toContain("f0EditBtn.disabled = !(selectedId && state?.job?.phase !== 'working' && hasCurve);");
     expect(client).toContain("if (!(editSaved || editDirty)) { msg.textContent = t.exportF0EditNone;");
     expect(client).toContain('r.generated');
     expect(text).toContain('f0RawGenerated');
@@ -192,7 +224,7 @@ describe('还原选中段', () => {
   });
 
   it('没有选区时禁用并提示先选一段，不会退回整首', () => {
-    expect(client).toContain('restoreSelBtn.disabled = !(selectedId && state?.ready && editF0 && editBase && !busy && hasSel);');
+    expect(client).toContain('restoreSelBtn.disabled = !(selectedId && editF0 && editBase && !busy && hasSel);');
     expect(client).toContain('restoreSelBtn.title = hasSel ? t.pitchRestoreHint : t.pitchRestoreNeedSelection;');
     expect(text).toContain("pitchRestoreNeedSelection: '先在波形上选一段。'");
     expect(text).toContain("pitchRestoreNeedSelection: 'Select a span on the waveform first.'");

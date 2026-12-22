@@ -12,6 +12,9 @@ export type RvcKind = 'clean' | 'cover';
 /** 输出音频格式：wav 无损，mp3 体积小。 */
 export type RvcFormat = 'wav' | 'mp3';
 
+/** 防削波方式：limit 只压超限瞬态峰；scale 整条等比调低（旧行为）。 */
+export type RvcClipMode = 'limit' | 'scale';
+
 /** 音高跟踪器：rmvpe 与训练标签同源；sw2 用 SwiftF0 打底再叠 pm 八度守卫。 */
 export type RvcF0Method = 'rmvpe' | 'sw2';
 
@@ -41,6 +44,8 @@ export interface RvcConfigSection {
   panelKind: RvcKind;
   /** 默认输出格式：面板翻唱 / 清唱 / 桌宠自动生成都用它；面板里仍可逐次切换。 */
   outputFormat: RvcFormat;
+  /** 防削波方式：默认峰值限幅；面板混音区仍可逐次切换。 */
+  clipMode: RvcClipMode;
   /** 翻唱完成后默认保存到翻唱库（面板勾选框与桌宠自动生成共用）。 */
   saveToLibrary: boolean;
   /** 默认保存原声副本，方便之后原地重跑。 */
@@ -230,6 +235,8 @@ export const RVC_DEFAULTS: RvcConfigSection = {
   singKind: 'clean',
   panelKind: 'cover',
   outputFormat: 'wav',
+  // 默认峰值限幅：只压超限瞬态峰，伴奏不再被整首压小（旧行为「整体缩放」仍可切回）。
+  clipMode: 'limit',
   // 默认保持旧行为：库里没有就让桌宠去 B 站现学一首。
   libraryOnly: false,
   saveToLibrary: true,
@@ -276,6 +283,8 @@ export const TIER_OPTIONS = `${RVC_ID}:tier`;
 export const KIND_OPTIONS = `${RVC_ID}:kind`;
 /** 输出格式下拉：wav / mp3。 */
 export const FORMAT_OPTIONS = `${RVC_ID}:format`;
+/** 防削波方式下拉：limit / scale。 */
+export const CLIP_OPTIONS = `${RVC_ID}:clip`;
 /** 默认音色下拉：选项由 `listVoices` 扫音色目录现算。 */
 export const VOICE_OPTIONS = `${RVC_ID}:voice`;
 /** 音高跟踪器下拉：rmvpe / sw2。 */
@@ -297,6 +306,7 @@ const TEXT = {
     libraryOnly: { title: '桌宠点歌只在翻唱库选取', description: '开启后桌宠只播放翻唱库里已有的歌；库里没有就如实说明，不会去 B 站搜索并现做一首。面板里的「B 站搜索」不受影响。' },
     panelKind: { title: '面板翻唱默认类型', description: '翻唱页 BGM 下拉与 B 站一键生成的初始选项；面板里仍可逐次切换。' },
     outputFormat: { title: '默认输出格式', description: '面板翻唱、清唱、母带和桌宠自动生成的默认输出格式。WAV 无损但文件大；MP3 体积小、分享方便。面板里仍可逐次切换。' },
+    clipMode: { title: '防削波方式', description: '混音峰值超过 0.99 时怎么处理。峰值限幅（默认）只压超限的那几毫秒峰值，其余样本不动：人声增益按设置生效，伴奏不会再被整首压小。整体缩放是旧行为：整条人声与伴奏一起等比调低，伴奏也跟着变小。面板混音区仍可逐次切换。' },
     saveToLibrary: { title: '完成后默认保存到翻唱库', description: '翻唱页「完成后保存到翻唱库」的初始勾选；桌宠自动生成也按它决定是否入库。关闭后桌宠仍会播放生成结果，只是不入库。' },
     keepSource: { title: '默认保存原声副本', description: '翻唱页「保存原声副本」的初始勾选；保存后可以在「最近翻唱」里原地重跑，不必重新选文件。' },
     mouthAnimation: { title: '唱歌时让嘴型动起来', description: '开启后，提示模型在开唱后用一句短哼（如「♪～」）带动桌宠的 pet_say 气泡，嘴型会跟着动；唱完或切歌后气泡结束、嘴自然闭上。关闭后不再为嘴型额外调 pet_say。桌面宠物的嘴只跟气泡走，所以这是插件侧能做到的动画，不是逐字音频口型。' },
@@ -347,6 +357,7 @@ const TEXT = {
     libraryOnly: { title: 'Pet songs: library only', description: 'On means the pet only plays songs already saved in the cover library. If a song is missing, it says so instead of searching Bilibili and making a new cover. The Bilibili search in the panel is not affected.' },
     panelKind: { title: 'Default panel cover type', description: 'Starting value for the BGM selector and Bilibili one-click generation; still switchable per run in the panel.' },
     outputFormat: { title: 'Default output format', description: 'Default output for panel covers, clean vocals, mastering and pet auto generation. WAV is lossless but large; MP3 is small and easy to share. Still switchable per run in the panel.' },
+    clipMode: { title: 'Anti-clipping mode', description: 'What to do when the mix peak goes above 0.99. Peak limiting (default) only lowers the peak for a few milliseconds, leaving the rest untouched: vocal gain applies as set and the instrumental is no longer pulled down as a whole. Whole-track scaling is the old behavior: the entire mix is scaled down together, so the instrumental shrinks too. Still switchable per run in the panel mix area.' },
     saveToLibrary: { title: 'Save finished covers to the library by default', description: 'Starting state of the "save to cover library" checkbox and whether pet auto generation is saved. When off, the pet still plays the generated result, it just is not added to the library.' },
     keepSource: { title: 'Keep the source audio by default', description: 'Starting state of the "keep source copy" checkbox; keeping it lets you rerun a cover in place from Recent covers without picking the file again.' },
     mouthAnimation: { title: 'Move the mouth while singing', description: 'On tells the model to start a short hum (for example "♪～") through a pet_say bubble when a song begins, so the pet mouth moves; after the song ends or switches, the bubble ends and the mouth closes. Off stops the extra pet_say call used only for mouth movement. The desktop pet mouth follows bubbles only, so this is plugin-side motion, not per-word audio lip sync.' },
@@ -426,6 +437,7 @@ export function configGroups(language: Language): ConfigGroup[] {
           [`${K}.libraryOnly`]: { type: 'boolean', title: t.libraryOnly.title, description: t.libraryOnly.description, 'x-hot': true },
           [`${K}.panelKind`]: { type: 'string', title: t.panelKind.title, description: t.panelKind.description, 'x-options': KIND_OPTIONS, 'x-hot': true },
           [`${K}.outputFormat`]: { type: 'string', title: t.outputFormat.title, description: t.outputFormat.description, 'x-options': FORMAT_OPTIONS, 'x-hot': true },
+          [`${K}.clipMode`]: { type: 'string', title: t.clipMode.title, description: t.clipMode.description, 'x-options': CLIP_OPTIONS, 'x-hot': true },
           [`${K}.saveToLibrary`]: { type: 'boolean', title: t.saveToLibrary.title, description: t.saveToLibrary.description, 'x-hot': true },
           [`${K}.keepSource`]: { type: 'boolean', title: t.keepSource.title, description: t.keepSource.description, 'x-hot': true },
           [`${K}.mouthAnimation`]: { type: 'boolean', title: t.mouthAnimation.title, description: t.mouthAnimation.description, 'x-hot': true },
@@ -482,6 +494,18 @@ export function kindOptions(language: Language): Array<{ value: RvcKind; label: 
     { value: 'clean', label: t.kindClean },
     { value: 'cover', label: t.kindCover },
   ];
+}
+
+/** 防削波方式下拉的选项。 */
+export function clipOptions(language: Language): Array<{ value: RvcClipMode; label: string }> {
+  return language === 'zh'
+    ? [{ value: 'limit', label: '峰值限幅（默认，只压超限瞬态峰）' }, { value: 'scale', label: '整体缩放（整首等比调低）' }]
+    : [{ value: 'limit', label: 'Peak limiting (default, only clamps overs)' }, { value: 'scale', label: 'Whole-track scaling (old behavior)' }];
+}
+
+/** 请求里的防削波方式；没带或非法时回落到给定默认值。 */
+export function resolveClipMode(value: unknown, fallback: RvcClipMode = 'limit'): RvcClipMode {
+  return value === 'limit' || value === 'scale' ? value : fallback;
 }
 
 /** 输出格式下拉的选项。 */
