@@ -30,7 +30,7 @@ describe('引擎未开启时按钮可点并弹「正在启动引擎」', () => {
   it('点击时弹浮层小窗并主动拉起引擎，后续动作等它就绪', () => {
     expect(client).toContain('function startEngineIfNeeded(): void {');
     expect(client).toContain('if (state?.ready) return;');
-    expect(client).toContain('showEngineStartingPopup(t.engineStarting);');
+    expect(client).toContain('showEngineStartingPopup(ctx, t.engineStarting);');
     expect(client).toContain("void ctx.invoke('start').catch(() => undefined);");
     expect(client).toContain('startEngineIfNeeded();');
     expect(text).toContain("engineStarting: '正在启动引擎'");
@@ -40,6 +40,8 @@ describe('引擎未开启时按钮可点并弹「正在启动引擎」', () => {
   it('小提示做成居中浮层小窗（类似弹窗），自动淡出且不拦点击', () => {
     expect(client).toContain("el.className = 'rvc-popup';");
     expect(client).toContain("el.setAttribute('role', 'status');");
+    expect(client).toContain('ctx.root.append(el);');
+    expect(client).not.toContain('document.body');
     expect(style).toContain('.rvc-popup {');
     expect(style).toContain('position: fixed;');
     expect(style).toContain('pointer-events: none;');

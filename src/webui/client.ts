@@ -53,22 +53,23 @@ function protectValue(input: string | number): number {
 }
 
 let enginePopupEl: HTMLDivElement | null = null;
-let enginePopupTimer = 0;
+let enginePopupTimer: Disposable | null = null;
 
 /** 引擎未就绪时点按钮弹出的居中浮层小窗，像弹窗一样，不挡操作、自动淡出。 */
-function showEngineStartingPopup(text: string): void {
+function showEngineStartingPopup(ctx: WebUiPanelContext, text: string): void {
   enginePopupEl?.remove();
-  window.clearTimeout(enginePopupTimer);
+  enginePopupTimer?.dispose();
   const el = document.createElement('div');
   el.className = 'rvc-popup';
   el.setAttribute('role', 'status');
   el.setAttribute('aria-live', 'polite');
   el.textContent = text;
-  document.body.append(el);
+  ctx.root.append(el);
   enginePopupEl = el;
-  enginePopupTimer = window.setTimeout(() => {
+  enginePopupTimer = ctx.timeout(() => {
+    if (enginePopupEl !== el) return;
     el.classList.add('is-leaving');
-    window.setTimeout(() => {
+    ctx.timeout(() => {
       el.remove();
       if (enginePopupEl === el) enginePopupEl = null;
     }, 220);
@@ -561,13 +562,13 @@ const servicePanel: WebUiPanel = {
     syncSliderFill(volumeInput);
     const volumeField = ui.field(t.rowVolume, volumeWrap);
     sheet.append(volumeField);
-    let volumeTimer: number | undefined;
+    let volumeTimer: Disposable | null = null;
     volumeInput.addEventListener('input', () => {
       volumeReadout.textContent = volumeInput.value;
       syncSliderFill(volumeInput);
-      if (volumeTimer) window.clearTimeout(volumeTimer);
-      volumeTimer = window.setTimeout(() => {
-        volumeTimer = undefined;
+      volumeTimer?.dispose();
+      volumeTimer = ctx.timeout(() => {
+        volumeTimer = null;
         void (async () => {
           try {
             render(await ctx.invoke<PanelState>('setVolume', [Number(volumeInput.value)]));
@@ -987,7 +988,7 @@ const convertPanel: WebUiPanel = {
     /** 引擎没开也能点：弹出「正在启动引擎」并拉起引擎，后面的请求会等它就绪。 */
     function startEngineIfNeeded(): void {
       if (state?.ready) return;
-      showEngineStartingPopup(t.engineStarting);
+      showEngineStartingPopup(ctx, t.engineStarting);
       void ctx.invoke('start').catch(() => undefined);
     }
 
@@ -2108,10 +2109,10 @@ const coverPanel: WebUiPanel = {
         const a = document.createElement('a');
         a.href = href;
         a.download = `${src.kind === 'master' ? 'master' : 'cover'}-${src.sessionId}.mp3`;
-        document.body.append(a);
+        ctx.root.append(a);
         a.click();
         a.remove();
-        setTimeout(() => URL.revokeObjectURL(href), 5000);
+        ctx.timeout(() => URL.revokeObjectURL(href), 5000);
       } catch (err) {
         msg.textContent = errText(err);
         msg.classList.add('bad');
@@ -2171,7 +2172,7 @@ const coverPanel: WebUiPanel = {
     /** 引擎没开也能点：弹出「正在启动引擎」并拉起引擎，后面的请求会等它就绪。 */
     function startEngineIfNeeded(): void {
       if (state?.ready) return;
-      showEngineStartingPopup(t.engineStarting);
+      showEngineStartingPopup(ctx, t.engineStarting);
       void ctx.invoke('start').catch(() => undefined);
     }
 
@@ -2863,7 +2864,7 @@ const coverPanel: WebUiPanel = {
           link.href = href;
           link.download = suggested;
           link.click();
-          setTimeout(() => URL.revokeObjectURL(href), 30_000);
+          ctx.timeout(() => URL.revokeObjectURL(href), 30_000);
           line.textContent = t.exportDownloaded(suggested);
           ui.toast(line.textContent);
         }
