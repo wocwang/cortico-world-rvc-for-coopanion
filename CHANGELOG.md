@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.2 — 2026-12-25
+
+- **翻唱会话补齐分轨留存（调音台准备）**：`cover()` 会话模式额外写 `stems/orig.wav`（原曲）、`stems/full.wav`（分离后的人声，含和声）、`stems/lead.wav`（去混响前的 lead，仅去混响生效时写），均为 PCM_16；单轨写失败只打警告，不影响整首翻唱。结果回传 `extraStems {orig, full, lead}`，`session.json` 的 `stems` 增加可选字段 `orig / full / lead`，旧会话保持缺省、现有 `vocals.wav`（干声）读取逻辑不变。
+- **「打开调音台」入口与全屏壳**：`webUi().panels` 新增 `mixer` 面板（不新增 HTTP 路由）；结果编辑底部按钮区首位新增「打开调音台」（无会话禁用），点击用 `window.open` 在系统浏览器新标签打开宿主 WebUI 路由 `#/provider/world%3Arvc/mixer?session=<会话编号>`，被弹窗拦截时给出提示。调音台面板以固定定位全屏覆盖层铺满浏览器视口，读 hash 里的会话编号调 `refineState` 并核对返回的 `session.id`（避免回落到别的会话）；处理无编号、找不到会话、401 需登录与其它失败提示；返回时先尝试关标签页，关不掉则回 RVC 翻唱页。钢琴卷帘、频谱、编辑与试听留待后续版本接入。
+- 验证：`python -m py_compile src/python/worker.py`、`pnpm typecheck`、`pnpm test`（32 文件 512 通过、2 项依赖 scipy 的既有测试跳过）、`pnpm build`；`describe:extension` / `check:extension`。
+
 ## 0.6.1 — 2026-12-24
 
 - **面板 B 站搜索与桌宠点歌共用歌名匹配规则（修 #2）**：`pickPanelCandidates` 不再按 `titleSimilarity` 的阈值（0.85 / 0.6 / 0.35）硬切 `matchLevel`，改为调用 `match.ts` 的 `songMatchLevel`（与桌宠同一套规则；整条粘贴的视频标题也纳入多种查询变体，并要求查询里点名的歌手 / 版本词在标题或 UP 主里出现）；`partial` 提示与置信度判断随之改为基于匹配级别。真实复测：「知否知否 林志炫」不再提示没找到确定版本、目标 `BV1VL4y1n7cY` 标 `suffix` 且无 `partial`；「知否知否」「此生不换」里「歌手《歌名》…」标题不再误报 partial；`Remember` 对 `Always Remember Us This Way` 仍为 `partial`；粘贴整条视频标题仍能命中。
