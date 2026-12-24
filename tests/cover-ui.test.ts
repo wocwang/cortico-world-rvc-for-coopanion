@@ -49,6 +49,21 @@ describe('引擎未开启时按钮可点并弹「正在启动引擎」', () => {
   });
 });
 
+describe('B 站候选卡片「试听」', () => {
+  it('每张候选卡片（含多 P 合集的分 P）旁都有试听按钮，点它下载原声播放', () => {
+    expect(client).toContain("biliPreviewing === biliKey(cand) ? t.biliPreviewStop : t.biliPreview");
+    expect(client).toContain("ctx.invokeBinary('biliPreview', [cand])");
+    expect(client).toContain('async function previewBiliCandidate(cand: BiliCandidate)');
+    expect(client).toContain('const biliAudio = document.createElement(\'audio\');');
+    expect(world).toContain("if (method === 'biliPreview') return this.biliPreviewFromPanel(args);");
+    expect(world).toContain('private async biliPreviewFromPanel(args: unknown[])');
+    expect(text).toContain("biliPreview: '试听'");
+    expect(text).toContain("biliPreview: 'Preview'");
+    expect(text).toContain("biliPreviewStop: '停止试听'");
+    expect(text).toContain("biliPreviewStop: 'Stop preview'");
+  });
+});
+
 describe('结果编辑选择会话后的跳转', () => {
   it('会话下拉不滚动，只刷新结果编辑数据', () => {
     const block = functionBlock('function chooseSession(');

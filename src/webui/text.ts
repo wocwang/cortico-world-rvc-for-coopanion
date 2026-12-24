@@ -176,6 +176,10 @@ const TEXT = {
       : d.tier > 1
         ? `完整标题没命中，缩到「${d.keyword}」后命中（第 ${d.tier} 级${d.filtered ? `，过滤 ${d.filtered} 条` : ''}）。`
         : `命中关键词「${d.keyword}」${d.filtered ? `，已过滤 ${d.filtered} 条直播 / 合集 / 片段` : ''}。`),
+    biliPreview: '试听',
+    biliPreviewStop: '停止试听',
+    biliPreviewLoading: (title: string) => `正在下载「${title}」试听…`,
+    biliPreviewing: (title: string) => `正在试听原声：${title}（B 站原曲，未翻唱）`,
     biliUse: '用这首生成',
     biliGenerating: (title: string) => `正在用「${title}」生成翻唱，一首歌要几分钟…`,
     sourcePicked: (name: string, size: string) => `当前音源：新文件 ${name} · ${size}（会新建一次翻唱，不覆盖当前工程）`,
@@ -683,6 +687,10 @@ const TEXT = {
       : d.tier > 1
         ? `The full title missed, so it narrowed to "${d.keyword}" (tier ${d.tier}${d.filtered ? `, ${d.filtered} filtered` : ''}).`
         : `Matched on "${d.keyword}"${d.filtered ? `, filtered out ${d.filtered} live / collection / clip items` : ''}.`),
+    biliPreview: 'Preview',
+    biliPreviewStop: 'Stop preview',
+    biliPreviewLoading: (title: string) => `Downloading "${title}" for preview…`,
+    biliPreviewing: (title: string) => `Previewing the original: ${title} (Bilibili audio, not a cover)`,
     biliUse: 'Generate with this',
     biliGenerating: (title: string) => `Generating a cover from "${title}" — a song takes a few minutes…`,
     sourcePicked: (name: string, size: string) => `Source: new file ${name} · ${size} (starts a new cover, does not overwrite this project)`,

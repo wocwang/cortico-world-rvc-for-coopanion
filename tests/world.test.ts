@@ -1350,6 +1350,214 @@ describe('B 站一键翻唱', () => {
   });
 });
 
+describe('试听 B 站原声（preview）', () => {
+  it('试听只下载并播放原声，不需要分离模型和引擎，播完清理临时文件', async () => {
+    const player = fakePlayer();
+    let fetched = 0;
+    const bili: BiliClient = {
+      search: async () => [],
+      fetch: async (_bvid, dest) => {
+        fetched += 1;
+        writeFileSync(dest, Buffer.alloc(64));
+        return { url: 'https://example.invalid/a', mime: 'audio/mp4', title: '林志炫 -《知否知否》', author: 'UP', durationSec: 244, bytes: 64 };
+      },
+    };
+    // 没有 installUvr、autoStart=false：试听不该被分离模型或引擎拦住。
+    const { world } = await makeWorld({ autoStart: false }, () => player, bili);
+    const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
+    const out = await tool.handler({ song: '知否知否', bvid: 'BV1VL4y1n7cY', preview: true }, {} as never) as ToolOutcome;
+    expect(out.failed).toBeUndefined();
+    expect(out.text).toContain('preview');
+    expect(out.text).toContain('not a cover');
+    expect(fetched).toBe(1);
+    expect(player.files).toHaveLength(1);
+    const played = player.files[0]!;
+    expect(existsSync(played)).toBe(true);
+    player.end();
+    expect(existsSync(played)).toBe(false);
+    const statusTool = world.tools().find((item) => item.name === 'rvc_status')!;
+    const status = await statusTool.handler({}, {} as never) as ToolOutcome;
+    expect(status.text).toContain('Nothing is playing');
+  });
+
+  it('试听允许 partial 候选，正常点歌仍被硬风险拦住', async () => {
+    const player = fakePlayer();
+    let fetched = 0;
+    const bili: BiliClient = {
+      search: async () => [{ bvid: 'BV0000000001', title: 'Always Remember Us This Way', author: 'UP', durationSec: 200, play: 1000 }],
+      fetch: async (_bvid, dest) => {
+        fetched += 1;
+        writeFileSync(dest, Buffer.alloc(64));
+        return { url: 'https://example.invalid/a', mime: 'audio/mp4', title: 'Always Remember Us This Way', author: 'UP', durationSec: 200, bytes: 64 };
+      },
+    };
+    const { world, dataDir } = await makeWorld({ autoStart: false }, () => player, bili);
+    installUvr(dataDir);
+    const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
+    const search = await tool.handler({ song: 'Remember', preview: true }, {} as never) as ToolOutcome;
+    expect(search.text).toContain('preview listen');
+    expect(search.text).toContain('BV0000000001');
+    expect(fetched).toBe(0);
+    // 不做试听时，partial 候选借 bvid 仍然被拦。
+    const blocked = await tool.handler({ song: 'Remember', bvid: 'BV0000000001' }, {} as never) as ToolOutcome;
+    expect(blocked.text).toContain("isn't safe to auto-start");
+    expect(fetched).toBe(0);
+    // 试听模式下可以下载并播放这条拿不准的候选。
+    const out = await tool.handler({ song: 'Remember', bvid: 'BV0000000001', preview: true }, {} as never) as ToolOutcome;
+    expect(out.failed).toBeUndefined();
+    expect(fetched).toBe(1);
+    expect(player.files).toHaveLength(1);
+  });
+
+  it('试听多 P 合集先回分 P 列表并提示带上 preview=true，选定分 P 只下一 P', async () => {
+    const player = fakePlayer();
+    let fetchedCid: number | undefined;
+    const bili: BiliClient = {
+      search: async () => [],
+      view: async () => ({
+        title: '时光音乐会合集',
+        durationSec: 7200,
+        pages: [
+          { cid: 11, page: 1, part: '知否知否', durationSec: 244 },
+          { cid: 22, page: 2, part: '另一首', durationSec: 250 },
+        ],
+      }),
+      fetch: async (_bvid, dest, _max, opts) => {
+        fetchedCid = opts?.cid;
+        writeFileSync(dest, Buffer.alloc(64));
+        return { url: 'https://example.invalid/a', mime: 'audio/mp4', title: '知否知否', author: 'UP', durationSec: 244, bytes: 64 };
+      },
+    };
+    const { world } = await makeWorld({ autoStart: false }, () => player, bili);
+    const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
+    const list = await tool.handler({ song: '知否知否', bvid: 'BV1VL4y1n7cY', preview: true }, {} as never) as ToolOutcome;
+    expect(list.text).toContain('a collection with 2 parts');
+    expect(list.text).toContain('preview=true');
+    expect(player.files).toHaveLength(0);
+    const out = await tool.handler({ song: '知否知否', bvid: 'BV1VL4y1n7cY', p: 1, preview: true }, {} as never) as ToolOutcome;
+    expect(out.failed).toBeUndefined();
+    expect(fetchedCid).toBe(11);
+    expect(player.files).toHaveLength(1);
+  });
+
+  it('硬性拦截会说明原因（含中文口语），用户二次确认 confirm=true 后仍可翻唱', async () => {
+    const player = fakePlayer();
+    let fetched = 0;
+    const bili: BiliClient = {
+      search: async () => [{ bvid: 'BV0000000001', title: '起风了 伴奏', author: 'UP', durationSec: 200, play: 1000 }],
+      fetch: async (_bvid, dest) => {
+        fetched += 1;
+        writeFileSync(dest, Buffer.alloc(64));
+        return { url: 'https://example.invalid/a', mime: 'audio/mp4', title: '起风了', author: 'UP', durationSec: 200, bytes: 64 };
+      },
+    };
+    const { world, dataDir } = await makeWorld(
+      { autoStart: false, saveToLibrary: false, keepStems: false },
+      () => player,
+      bili,
+    );
+    installUvr(dataDir);
+    (world as unknown as { engine: unknown }).engine = {
+      ready: () => true,
+      state: () => ({ phase: 'ready', model: 'daifeiyu', detail: null }),
+      cover: async (req: { output: string }) => {
+        writeFileSync(req.output, pcm16Wav(1));
+        return { ms: 1, durationSec: 1, sampleRate: 44100 };
+      },
+      stop: async () => undefined,
+    };
+    const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
+    const search = await tool.handler({ song: '起风了' }, {} as never) as ToolOutcome;
+    expect(search.text).toContain('do not auto-start');
+    expect(search.text).toContain('标题看着像伴奏');
+    expect(search.text).toContain('confirm=true');
+    const blocked = await tool.handler({ song: '起风了', bvid: 'BV0000000001' }, {} as never) as ToolOutcome;
+    expect(blocked.text).toContain("isn't safe to auto-start");
+    expect(blocked.text).toContain('标题看着像伴奏');
+    expect(fetched).toBe(0);
+    const confirmed = await tool.handler({ song: '起风了', bvid: 'BV0000000001', confirm: true }, {} as never) as ToolOutcome;
+    expect(confirmed.failed).toBeUndefined();
+    expect(confirmed.text).toContain("I haven't sung");
+    expect(fetched).toBe(1);
+    await waitFor(() => player.files.length > 0, 2_000);
+  });
+
+  it('其他硬性拦截（不到一分钟等）也能试听，不被拦截挡住', async () => {
+    const player = fakePlayer();
+    let fetched = 0;
+    const bili: BiliClient = {
+      search: async () => [{ bvid: 'BV0000000001', title: '起风了 官方MV', author: 'UP', durationSec: 30, play: 1000 }],
+      fetch: async (_bvid, dest) => {
+        fetched += 1;
+        writeFileSync(dest, Buffer.alloc(64));
+        return { url: 'https://example.invalid/a', mime: 'audio/mp4', title: '起风了', author: 'UP', durationSec: 30, bytes: 64 };
+      },
+    };
+    const { world } = await makeWorld({ autoStart: false }, () => player, bili);
+    const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
+    const search = await tool.handler({ song: '起风了', preview: true }, {} as never) as ToolOutcome;
+    expect(search.text).toContain('BV0000000001');
+    expect(search.text).toContain('视频不到一分钟');
+    const out = await tool.handler({ song: '起风了', bvid: 'BV0000000001', preview: true }, {} as never) as ToolOutcome;
+    expect(out.failed).toBeUndefined();
+    expect(fetched).toBe(1);
+    expect(player.files).toHaveLength(1);
+  });
+
+  it('试听搜索保留超长单 P 候选，可先听再决定', async () => {
+    const player = fakePlayer();
+    let fetched = 0;
+    const bili: BiliClient = {
+      search: async () => [{ bvid: 'BV0000000001', title: '起风了 完整版', author: 'UP', durationSec: 7200, play: 1000 }],
+      view: async () => ({
+        title: '起风了 完整版',
+        durationSec: 7200,
+        pages: [{ cid: 33, page: 1, part: '起风了 完整版', durationSec: 7200 }],
+      }),
+      fetch: async (_bvid, dest) => {
+        fetched += 1;
+        writeFileSync(dest, Buffer.alloc(64));
+        return { url: 'https://example.invalid/a', mime: 'audio/mp4', title: '起风了', author: 'UP', durationSec: 7200, bytes: 64 };
+      },
+    };
+    const { world } = await makeWorld({ autoStart: false }, () => player, bili);
+    const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
+    const search = await tool.handler({ song: '起风了', preview: true }, {} as never) as ToolOutcome;
+    expect(search.text).toContain('BV0000000001');
+    expect(search.text).toContain('视频超过 15 分钟');
+    const out = await tool.handler({ song: '起风了', bvid: 'BV0000000001', preview: true }, {} as never) as ToolOutcome;
+    expect(out.failed).toBeUndefined();
+    expect(fetched).toBe(1);
+    expect(player.files).toHaveLength(1);
+  });
+
+  it('面板 biliPreview 下载候选回 $file 句柄，换一首时清掉旧临时文件', async () => {
+    let fetched = 0;
+    const bili: BiliClient = {
+      search: async () => [],
+      fetch: async (_bvid, dest) => {
+        fetched += 1;
+        writeFileSync(dest, Buffer.alloc(128, fetched));
+        return { url: 'https://example.invalid/a', mime: 'audio/mp4', title: '起风了', author: 'UP', durationSec: 200, bytes: 128 };
+      },
+    };
+    const { invoke } = await makeWorld({ autoStart: false }, undefined, bili);
+    const first = (await invoke('biliPreview', [{ bvid: 'BV0000000001', title: '起风了', cid: 11 }])) as {
+      $file: { mime: string; path: string; bytes: number; sha256: string };
+    };
+    expect(first.$file.mime).toBe('audio/mp4');
+    expect(first.$file.bytes).toBe(128);
+    expect(first.$file.sha256).toHaveLength(64);
+    expect(existsSync(first.$file.path)).toBe(true);
+    const second = (await invoke('biliPreview', [{ bvid: 'BV0000000002', title: '晴天' }])) as {
+      $file: { path: string };
+    };
+    expect(fetched).toBe(2);
+    expect(existsSync(first.$file.path)).toBe(false);
+    expect(existsSync(second.$file.path)).toBe(true);
+  });
+});
+
 describe('B 站多 P 与单 P 超长', () => {
   const multiHit = (bvid: string, title: string, durationSec: number): SearchHit => ({
     bvid, title, author: 'UP主', durationSec, play: 1000,
@@ -1378,20 +1586,27 @@ describe('B 站多 P 与单 P 超长', () => {
     },
   });
 
-  it('单 P 超长跳过并报条数，多 P 保留为候选', async () => {
+  it('单 P 超长作为硬拦截候选列出（不下载、可确认后直接翻唱），多 P 保留为候选', async () => {
     const player = fakePlayer();
     const fetched = { count: 0 as number, cid: undefined as number | undefined };
     const { world, dataDir } = await makeWorld({}, () => player, multiBili(fetched));
     installUvr(dataDir);
     const tool = world.tools().find((item) => item.name === 'rvc_sing')!;
     const out = await tool.handler({ song: '起风了' }, {} as never) as ToolOutcome;
-    expect(out.text).toContain('I left out 1 result that is too long to use.');
-    expect(out.text).toContain('另有 1 条超长视频，我没有算进来。');
-    expect(out.text).not.toContain('BV0000000001');
+    // 超长单 P 不静默消失：带「太长啦」原因列出，需用户确认（confirm=true）或先试听，模型不得自行确认。
+    expect(out.text).toContain('BV0000000001');
+    expect(out.text).toContain('视频超过 15 分钟');
+    expect(out.text).toContain('confirm=true');
+    expect(out.text).not.toContain('I left out');
     expect(out.text).toContain('BV0000000002');
     expect(out.text).toContain('multi-part collection with 2 parts');
     expect(fetched.count).toBe(0);
     expect(player.files).toHaveLength(0);
+    // 没确认前带 bvid 重试仍被拦；确认后直接下载，不要求先试听。
+    const blocked = await tool.handler({ song: '起风了', bvid: 'BV0000000001' }, {} as never) as ToolOutcome;
+    expect(blocked.text).toContain("isn't safe to auto-start");
+    expect(blocked.text).toContain('do NOT need to listen first');
+    expect(fetched.count).toBe(0);
   });
 
   it('选定多 P 合集不带 p 时先返回分 P 列表（最多 20 条）', async () => {

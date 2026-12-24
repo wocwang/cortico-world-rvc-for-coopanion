@@ -17,12 +17,28 @@ const KEEP_CHAR = /[\p{L}\p{N}]/u;
 /** 分词：字母/数字之外的连续字符都算分隔。 */
 const TOKEN_SPLIT = /[^\p{L}\p{N}]+/u;
 
-/** 检索名规范化：只留字母与数字，统一小写；表情、书名号、空格、标点都不参与比较。 */
+/**
+ * 常见繁体字 → 简体字（只用于检索比较，不改展示文案）：歌手名 / 歌名简繁混写时
+ * （如「黄霄云」对「黄霄雲《此生不换》」）仍能对上。按两字一对逐个折叠，不依赖外部词典。
+ */
+const VARIANT_PAIRS =
+  '雲云張张陳陈鄧邓劉刘黃黄華华傑杰倫伦愛爱夢梦聲声樂乐時时間间後后來来過过還还這这麼么說说誰谁對对開开關关門门問问聽听見见現现實实學学習习書书寫写電电話话語语讀读頭头臉脸淚泪傷伤難难離离別别雙双單单飛飞機机車车馬马鳥鸟魚鱼龍龙鳳凤風风紅红藍蓝綠绿銀银鐵铁錢钱買买賣卖貴贵價价輕轻長长舊旧壞坏醜丑惡恶錯错歸归嗎吗們们樣样為为會会沒没無无經经將将讓让給给從从於于與与雖虽許许應应該该須须詞词詩诗戀恋緣缘歡欢記记憶忆繼继續续結结敗败勝胜負负輸输贏赢獲获捨舍選选擇择決决變变響响藝艺體体團团队队员员師师醫医萬万億亿兩两個个隻只條条塊块點点幾几鐘钟號号碼码線线網网络络視视频频劇剧场场館馆廳厅區区縣县鄉乡镇镇國国際际亞亚歐欧東东橋桥島岛灣湾歲岁獎奖獨独環环產产異异當当盡尽監监盤盘眾众確确種种稱称穩稳窮穷競竞筆笔節节範范簡简約约級级紀纪純纯紙纸納纳細细組组終终絕绝統统絲丝維维緊紧練练編编縮缩總总織织纏缠罰罚罷罢義义聞闻聯联職职腦脑腳脚臨临舉举藥药處处虛虚蟲虫衝冲補补裝装裡里裏里製制複复襲袭規规覽览覺觉觀观觸触計计訂订認认討讨訓训議议講讲謝谢證证識识譯译護护讚赞貝贝財财貨货責责費费資资賓宾賞赏賠赔賽赛贈赠趕赶躍跃軌轨軍军軟软較较載载輔辅輛辆輪轮輯辑轉转辭辞農农運运達达違违遺遗遙遥郵邮鄰邻釋释針针鈴铃銳锐鋒锋鍵键錦锦鏡镜鑰钥閃闪閉闭閒闲閑闲陽阳陰阴陣阵階阶陸陆險险隨随隱隐霧雾靈灵靜静頁页頂顶項项順顺預预領领顏颜願愿類类顧顾顯显臺台檯台颱台飯饭飲饮飾饰餅饼養养餘余館馆饅馒駕驾騎骑騙骗驅驱驕骄驗验驚惊髮发發发鬥斗鬧闹魯鲁鮮鲜鯨鲸鴨鸭鵝鹅鶴鹤鷹鹰麥麦黨党齊齐齒齿齡龄龜龟';
+
+const FOLD: Record<string, string> = {};
+for (let i = 0; i + 1 < VARIANT_PAIRS.length; i += 2) {
+  FOLD[VARIANT_PAIRS[i]!] = VARIANT_PAIRS[i + 1]!;
+}
+
+function foldChar(ch: string): string {
+  return FOLD[ch] ?? ch;
+}
+
+/** 检索名规范化：只留字母与数字，统一小写并把常见繁体折叠成简体；标点、空格、表情都不参与比较。 */
 export function norm(text: string): string {
   const raw = String(text || '').toLowerCase();
   let out = '';
   for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!;
+    const ch = foldChar(raw[i]!);
     if (KEEP_CHAR.test(ch)) out += ch;
   }
   return out;
@@ -36,7 +52,7 @@ function normWithMap(text: string): { value: string; map: number[] } {
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i]!;
     if (!KEEP_CHAR.test(ch)) continue;
-    value += ch;
+    value += foldChar(ch);
     map.push(i);
   }
   return { value, map };
@@ -209,25 +225,62 @@ export function looksLikeVersionTail(extra: string): boolean {
 
 export type SongMatchLevel = 'exact' | 'suffix' | 'partial' | 'none';
 
+/** 标题里被书名号 / 引号整段写明的歌名，是否就是查询词（或查询词 + 版本尾巴）。 */
+function quotedSongMatch(title: string, q: string): boolean {
+  const raw = stripTags(title);
+  // 多个书名号多半是串烧 / 歌单，不按同名单曲放行。
+  if ([...raw.matchAll(/《([^》]*)》/g)].map((m) => norm(m[1] ?? '')).filter(Boolean).length > 1) return false;
+  const re = /《([^》]*)》|「([^」]*)」|『([^』]*)』/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw))) {
+    const inner = norm(m[1] ?? m[2] ?? m[3] ?? '');
+    if (!inner) continue;
+    if (inner === q) return true;
+    if (inner.startsWith(q) && looksLikeVersionTail(inner.slice(q.length))) return true;
+  }
+  return false;
+}
+
+/** 歌名前面那段能不能是「歌手 / 宣传词」前缀：明确的分隔符，或空格隔开的 2–8 字汉字名。 */
+function leadingPrefixOk(core: string, songStart: number, boundary: boolean): boolean {
+  const headRaw = core.slice(0, songStart).trim();
+  if (!norm(headRaw)) return false;
+  // 「歌手 - 歌名」「歌手 | 歌名」这类明确分隔。
+  if (/[-–—|｜]/.test(core.slice(Math.max(0, songStart - 3), songStart))) return true;
+  // 没有强分隔符时，只认由标点 / 空格隔开的汉字歌手名，避免拆开两词英文歌名。
+  return boundary && ARTIST_CJK.test(norm(headRaw));
+}
+
 /**
  * 歌名级匹配：exact 整名相同；suffix 歌名 + 歌手/版本尾巴；partial 只是标题里包含这个词
  * （如「Always Remember Us This Way」里的 remember）；none 完全没出现。
+ * 歌名不在标题开头也认：「歌手《歌名》…」「歌手 - 歌名」这类合集 / 录音棚标题很常见，
+ * 只要书名号整段写明歌名，或前面是隔开的歌手前缀且后面只剩版本尾巴，都算 suffix。
  * partial 永远不能自动开跑 —— 那是另一首歌。
  */
 export function songMatchLevel(title: string, query: string): SongMatchLevel {
   const q = norm(query);
   if (!q) return 'none';
   const core = songCoreText(title);
-  const plain = norm(core);
+  const { value: plain, map } = normWithMap(core);
   if (!plain) return 'none';
   if (plain === q) return 'exact';
   if (plain.startsWith(q)) {
-    const { map } = normWithMap(core);
     const end = map[q.length - 1];
     if (end === undefined) return 'partial';
     return looksLikeVersionTail(core.slice(end + 1)) ? 'suffix' : 'partial';
   }
-  return plain.includes(q) ? 'partial' : 'none';
+  const at = plain.indexOf(q);
+  if (at < 0) return 'none';
+  if (quotedSongMatch(title, q)) return 'suffix';
+  const start = map[at];
+  const end = map[at + q.length - 1];
+  if (start === undefined || end === undefined) return 'partial';
+  const raw = String(core);
+  const boundary = start > 0 && !KEEP_CHAR.test(raw[start - 1]!);
+  if (!leadingPrefixOk(raw, start, boundary)) return 'partial';
+  const tail = raw.slice(end + 1);
+  return !tail.trim() || looksLikeVersionTail(tail) ? 'suffix' : 'partial';
 }
 
 /** 文本里歌名之后的原文尾巴（按规范化后的首次命中），用来猜歌手；没有命中返回空串。 */

@@ -1130,6 +1130,18 @@ const coverPanel: WebUiPanel = {
     biliRow.append(ui.field(t.biliSong, biliQuery), ui.field(t.biliKind, biliKind));
     const biliActs = ui.actions();
     biliActs.append(biliBtn);
+    // 候选「试听」：单独一个 audio，播放 B 站下载下来的原声；切歌 / 重搜前先停。
+    const biliAudio = document.createElement('audio');
+    biliAudio.hidden = true;
+    let biliPreviewing = '';
+    let biliAudioUrl = '';
+    let biliPreviewSeq = 0;
+    let lastBiliPick: BiliPickResp | null = null;
+    biliAudio.addEventListener('ended', () => {
+      stopBiliPreview();
+      biliLine.textContent = '';
+      if (lastBiliPick) renderBiliCandidates(lastBiliPick);
+    });
 
     // 第一组：会重跑变声的参数。
     const pitch = ui.input({ type: 'number', value: '0' });
@@ -1857,12 +1869,13 @@ const coverPanel: WebUiPanel = {
       recentSheet.el, sheet, audio, resultLine, dlRow,
       refineSheet.el, waveSheet.el, masterSheet.el, segmentSheet.el, abSheet.el,
       librarySheet.el,
-      abAudioA, abAudioB, libraryAudio, msg,
+      abAudioA, abAudioB, libraryAudio, biliAudio, msg,
     );
     ctx.own(disposable(() => {
       stopPreview();
       stopAB();
       stopLibraryPreview();
+      stopBiliPreview();
       if (previewCtx) void previewCtx.close();
       if (abUrlA) URL.revokeObjectURL(abUrlA);
       if (abUrlB) URL.revokeObjectURL(abUrlB);
@@ -2210,8 +2223,57 @@ const coverPanel: WebUiPanel = {
       dereverbStrength.field.hidden = action === 'remix';
     }
 
+    function biliKey(cand: BiliCandidate): string {
+      return `${cand.bvid}:${cand.cid ?? 0}:${cand.p ?? 0}`;
+    }
+
+    function stopBiliPreview(): void {
+      biliPreviewSeq += 1;
+      biliAudio.pause();
+      biliAudio.removeAttribute('src');
+      if (biliAudioUrl) {
+        URL.revokeObjectURL(biliAudioUrl);
+        biliAudioUrl = '';
+      }
+      biliPreviewing = '';
+    }
+
+    /** 试听候选原声：后端下载 B 站音频，回来用面板里的 audio 直接放；再点一次停。 */
+    async function previewBiliCandidate(cand: BiliCandidate): Promise<void> {
+      const key = biliKey(cand);
+      if (biliPreviewing === key) {
+        stopBiliPreview();
+        biliLine.textContent = '';
+        biliLine.classList.remove('bad');
+        if (lastBiliPick) renderBiliCandidates(lastBiliPick);
+        return;
+      }
+      stopBiliPreview();
+      const seq = biliPreviewSeq;
+      biliLine.classList.remove('bad');
+      biliLine.textContent = t.biliPreviewLoading(cand.title);
+      try {
+        const blob = await ctx.invokeBinary('biliPreview', [cand]);
+        if (seq !== biliPreviewSeq) return;
+        if (biliAudioUrl) URL.revokeObjectURL(biliAudioUrl);
+        biliAudioUrl = URL.createObjectURL(blob);
+        biliAudio.src = biliAudioUrl;
+        biliPreviewing = key;
+        biliLine.textContent = t.biliPreviewing(cand.title);
+        if (lastBiliPick) renderBiliCandidates(lastBiliPick);
+        await biliAudio.play();
+      } catch (err) {
+        if (seq !== biliPreviewSeq) return;
+        stopBiliPreview();
+        biliLine.textContent = errText(err);
+        biliLine.classList.add('bad');
+        if (lastBiliPick) renderBiliCandidates(lastBiliPick);
+      }
+    }
+
     /** 每次搜索都列候选：按相似度排序，用户点哪首就只跑哪首。 */
     function renderBiliCandidates(pick: BiliPickResp): void {
+      lastBiliPick = pick;
       biliCandidates.textContent = '';
       for (const [index, cand] of pick.candidates.entries()) {
         const row = ui.h('div', 'rvc-library-row');
@@ -2248,28 +2310,36 @@ const coverPanel: WebUiPanel = {
           });
           acts.append(toggle);
           for (const part of parts.slice(0, 20)) {
+            const chosen: BiliCandidate = {
+              ...cand,
+              title: part.part ? `${cand.title} · ${part.part}` : `${cand.title} · P${part.page}`,
+              durationSec: part.durationSec,
+              p: part.page,
+              cid: part.cid,
+            };
             const partBtn = ui.button(
               `${part.page}. ${part.part || '—'} · ${ui.fmt.duration(part.durationSec * 1000)}`,
               {
                 size: 'sm',
                 onClick: () => {
                   if (part.overlong) return;
-                  const chosen: BiliCandidate = {
-                    ...cand,
-                    title: part.part ? `${cand.title} · ${part.part}` : `${cand.title} · P${part.page}`,
-                    durationSec: part.durationSec,
-                    p: part.page,
-                    cid: part.cid,
-                  };
                   void runBili([chosen]);
                 },
               },
             );
+            const listenBtn = ui.button(
+              biliPreviewing === biliKey(chosen) ? t.biliPreviewStop : t.biliPreview,
+              { size: 'sm', onClick: () => void previewBiliCandidate(chosen) },
+            );
             if (part.overlong) {
               partBtn.disabled = true;
               partBtn.title = t.biliPartOverlongTag;
+              listenBtn.disabled = true;
+              listenBtn.title = t.biliPartOverlongTag;
             }
-            partBox.append(partBtn);
+            const partRow = ui.actions();
+            partRow.append(partBtn, listenBtn);
+            partBox.append(partRow);
           }
           const rest = parts.length - 20;
           if (rest > 0) partBox.append(ui.h('div', 'rvc-detail', `…+${rest}`));
@@ -2277,8 +2347,13 @@ const coverPanel: WebUiPanel = {
           biliCandidates.append(row);
           continue;
         }
-        // 带上后面的候选：用户选的那条失效/412 时还能自动换下一条。
-        acts.append(ui.button(t.biliUse, { size: 'sm', onClick: () => void runBili(pick.candidates.slice(index)) }));
+        // 拿不准版本时先听原声；带上后面的候选：用户选的那条失效/412 时还能自动换下一条。
+        acts.append(
+          ui.button(biliPreviewing === biliKey(cand) ? t.biliPreviewStop : t.biliPreview, {
+            size: 'sm', onClick: () => void previewBiliCandidate(cand),
+          }),
+          ui.button(t.biliUse, { size: 'sm', onClick: () => void runBili(pick.candidates.slice(index)) }),
+        );
         row.append(head, meta, acts);
         biliCandidates.append(row);
       }
@@ -2289,6 +2364,7 @@ const coverPanel: WebUiPanel = {
       msg.textContent = '';
       msg.classList.remove('bad');
       biliLine.classList.remove('bad');
+      stopBiliPreview();
       const query = biliQuery.value.trim();
       if (!query) { msg.textContent = t.biliNeedSong; msg.classList.add('bad'); return; }
       if (!state?.uvr5) { msg.textContent = t.coverNeedsUvr; msg.classList.add('bad'); return; }

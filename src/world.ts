@@ -228,6 +228,17 @@ function warningText(warning: string): string {
   return warning;
 }
 
+/** 硬性拦截原因的中文口语版：模型可直接转告用户，不必自己翻。 */
+function warningZh(warning: string): string {
+  if (warning === 'partial') return '标题只是包含歌名，可能不是同一首歌';
+  if (warning === 'bad-title') return '标题看着像伴奏、教程、片段或合集，不是原曲';
+  if (warning === 'clickbait') return '标题像标题党';
+  if (warning === 'short') return '视频不到一分钟，像片段';
+  if (warning === 'overlong') return '视频超过 15 分钟，太长啦';
+  if (warning === 'missing-qualifier') return '少了你要的歌手或版本';
+  return warningText(warning);
+}
+
 /** 0..1 参数收进合法范围；缺失或非法时用配置里的默认值。 */
 function clamp01(value: unknown, fallback: number): number {
   const number = Number(value);
@@ -500,10 +511,13 @@ export class RvcWorld implements World {
   private playback: {
     id: number;
     title: string;
-    kind: LibraryKind;
+    /** `preview` 表示试听 B 站原声（没分离、没变声）。 */
+    kind: LibraryKind | 'preview';
     durationSec: number;
     startedAt: number;
   } | null = null;
+  /** 面板候选试听下载下来的临时文件；换一首 / 卸载时删掉，别堆在 tmp 里。 */
+  private readonly biliPreviewFiles = new Set<string>();
   /** 播放代次：stop / 新歌会自增，旧的 onEnded 回调不再改状态。 */
   private playbackId = 0;
   /** 当前播放音量 0..100；配置默认值，桌宠/面板调了立即生效。 */
@@ -591,7 +605,7 @@ export class RvcWorld implements World {
       promptDocs: [{
         key: `worlds.${RVC_ID}.envPrompt`,
         title: `${worldLabel(language)} · 环境提示词`,
-        description: '桌宠点歌：rvc_sing 按歌名从翻唱库取歌，省略 song 随机；不传 kind 时用配置里的默认类型，明确要另一种才传 kind；发 QQ 语音时传 forQq 并把附件句柄交给 qq_send voiceFile。',
+        description: '桌宠点歌：rvc_sing 按歌名从翻唱库取歌，省略 song 随机；不传 kind 时用配置里的默认类型，明确要另一种才传 kind；被硬性拦截的候选先说原因，用户明确确认后传 confirm=true 仍可翻唱；拿不准版本时传 preview=true 先下载 B 站原声试听（任何候选都可试听）；发 QQ 语音时传 forQq 并把附件句柄交给 qq_send voiceFile。',
         path: ENV_PROMPT_PATH,
         role: 'envPrompt',
         vars: [
@@ -720,6 +734,7 @@ export class RvcWorld implements World {
     this.cancelIdle();
     this.songPlayer?.close();
     this.songPlayer = null;
+    this.dropBiliPreviewFiles();
     this.ffmpeg?.cancel();
     this.installer?.cancel();
     this.venv?.cancel();
@@ -1428,6 +1443,56 @@ export class RvcWorld implements World {
     } finally {
       rmSync(download.source, { force: true });
     }
+  }
+
+  /** 面板候选「试听」：下载选中那条的原声到临时文件，交给浏览器播放；不分离也不变声。 */
+  private async biliPreviewFromPanel(args: unknown[]): Promise<Record<string, unknown>> {
+    const raw = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as Record<string, unknown>;
+    const [candidate] = parseBiliCandidates([raw]);
+    if (!candidate) throw new RvcError('param', '缺少有效的 BV 号');
+    if (candidate.durationSec > OVERLONG_SEC) {
+      throw new RvcError('param',
+        `选中的视频 / 分 P 时长 ${clock(candidate.durationSec)}，超过 ${Math.round(OVERLONG_SEC / 60)} 分钟上限，不适合试听。`);
+    }
+    const tmpDir = join(this.opts.dataDir, 'tmp');
+    mkdirSync(tmpDir, { recursive: true });
+    const dest = join(tmpDir, `bili-preview-${randomUUID()}.m4a`);
+    try {
+      await this.bili.fetch(candidate.bvid, dest, MAX_BILI_BYTES, candidate.cid ? { cid: candidate.cid } : {});
+    } catch (err) {
+      rmSync(dest, { force: true });
+      throw new RvcError('param', `B 站音频下载失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    this.dropBiliPreviewFiles();
+    this.biliPreviewFiles.add(dest);
+    return this.fileDescriptor(dest, 'audio/mp4');
+  }
+
+  /** 换下一首试听时删掉上一次的临时文件。 */
+  private dropBiliPreviewFiles(): void {
+    for (const path of this.biliPreviewFiles) rmSync(path, { force: true });
+    this.biliPreviewFiles.clear();
+  }
+
+  /** 给面板流式读取的 `$file` 句柄（与 libraryFile 同一套字段）。 */
+  private async fileDescriptor(fullPath: string, mime?: string): Promise<Record<string, unknown>> {
+    const ext = extname(fullPath).toLowerCase();
+    const bytes = statSync(fullPath).size;
+    const sha256 = await new Promise<string>((resolve, reject) => {
+      const hash = createHash('sha256');
+      createReadStream(fullPath)
+        .on('data', (chunk) => { hash.update(chunk); })
+        .on('end', () => resolve(hash.digest('hex')))
+        .on('error', reject);
+    });
+    return {
+      $file: {
+        mime: mime ?? AUDIO_MIME[ext] ?? 'application/octet-stream',
+        path: fullPath,
+        bytes,
+        sha256,
+      },
+    };
   }
 
   /** 按候选顺序下载：一条失效/412 就换下一条；返回临时文件与展示名。 */
@@ -2327,23 +2392,7 @@ export class RvcWorld implements World {
   /** 试听：把库里的文件交给浏览器流式读取（`$file`），不用 base64 塞整首；sha256 边读边算。 */
   private async libraryFile(id: string): Promise<Record<string, unknown>> {
     const entry = resolveLibraryFile(this.libraryDir, id);
-    const ext = extname(entry.fullPath).toLowerCase() || '.wav';
-    const bytes = statSync(entry.fullPath).size;
-    const sha256 = await new Promise<string>((resolve, reject) => {
-      const hash = createHash('sha256');
-      createReadStream(entry.fullPath)
-        .on('data', (chunk) => { hash.update(chunk); })
-        .on('end', () => resolve(hash.digest('hex')))
-        .on('error', reject);
-    });
-    return {
-      $file: {
-        mime: AUDIO_MIME[ext] ?? 'application/octet-stream',
-        path: entry.fullPath,
-        bytes,
-        sha256,
-      },
-    };
+    return this.fileDescriptor(entry.fullPath);
   }
 
   /**
@@ -2475,7 +2524,7 @@ export class RvcWorld implements World {
     if (current) {
       const elapsed = Math.max(0, Math.floor((Date.now() - current.startedAt) / 1000));
       const total = current.durationSec > 0 ? ` of ${clock(current.durationSec)}` : '';
-      const label = current.kind === 'clean' ? 'clean vocal' : 'cover';
+      const label = this.playbackLabel(current.kind);
       return `currently playing "${current.title}" (${label}), ${clock(elapsed)}${total} elapsed`;
     }
     if (this.autoSingBusy) {
@@ -2530,14 +2579,18 @@ export class RvcWorld implements World {
     });
   }
 
+  private playbackLabel(kind: LibraryKind | 'preview'): string {
+    return kind === 'clean' ? 'clean vocal' : kind === 'preview' ? 'original preview, not converted' : 'cover';
+  }
+
   /** 记下开始播放；返回代次，结束回调据此决定是否还改状态。 */
-  private beginPlayback(title: string, kind: LibraryKind, notify: boolean, blobs?: BlobInput[]): number {
+  private beginPlayback(title: string, kind: LibraryKind | 'preview', notify: boolean, blobs?: BlobInput[]): number {
     const id = ++this.playbackId;
     this.playback = { id, title, kind, durationSec: 0, startedAt: Date.now() };
     // 成功开播就算这次失败已经翻篇，别让旧原因一直挂在 rvc_status 上。
     this.lastAutoSingFailure = null;
     if (notify) {
-      const label = kind === 'clean' ? 'clean vocal' : 'cover';
+      const label = this.playbackLabel(kind);
       this.pushPlayback(`Started playing "${title}" (${label}).`, 'debounce', blobs);
     }
     return id;
@@ -2572,6 +2625,10 @@ export class RvcWorld implements World {
     const source = args.source === 'bilibili' ? 'bilibili' : 'library';
     // 回执 / 播放完成事件附带可直接发 QQ 语音条的 WAV 附件；本机外放默认不生成。
     const forQq = args.forQq === true;
+    // 试听：下载 B 站原声直接播放，不分离、不变声、不入库；用户拿不准版本时先听再决定。
+    const preview = args.preview === true;
+    // 二次确认：已把硬性拦截原因如实告诉用户、用户仍明确要做这一条时传 true。
+    const confirm = args.confirm === true;
     // 用户在候选表里点了具体一条：按 BV 号直接下载，不再重新搜索、不再换一首。
     const bvid = typeof args.bvid === 'string' && isBvid(args.bvid.trim()) ? args.bvid.trim() : '';
     // 多 P 合集的分 P：p 从 1 开始，cid 是分 P 的 cid；两者都传时以 cid 为准。
@@ -2592,7 +2649,7 @@ export class RvcWorld implements World {
     if (this.autoSingBusy) await this.interruptAutoSing();
     if (!player) return { text: 'Nothing played: the local player is not ready.', failed: true };
 
-    if (!bvid && source === 'library') {
+    if (!preview && !bvid && source === 'library') {
       const pick = pickSong(this.libraryDir, { song, kind });
       if ('entry' in pick) {
         const full = join(this.libraryDir, pick.entry.file);
@@ -2635,10 +2692,10 @@ export class RvcWorld implements World {
           : 'Pet song requests are set to library only. Tell the person to save a song in the RVC panel first, or turn off "Only pick songs from the cover library" in the RVC settings.',
       };
     }
-    if (this.job?.phase === 'working') {
+    if (!preview && this.job?.phase === 'working') {
       return { text: 'The RVC panel is busy with another conversion. Wait for it to finish, or stop it, then ask again.' };
     }
-    if (!this.biliReady()) {
+    if (!preview && !this.biliReady()) {
       this.recordAutoSingFailure('separate', song || bvid, new Error('the vocal-separation model is not installed'));
       return { text: `I cannot make "${song}" automatically: the vocal-separation model is not installed. Ask the person to open the RVC panel and click "install" on the Service page.`, failed: true };
     }
@@ -2653,8 +2710,9 @@ export class RvcWorld implements World {
         return { text: `Bilibili search for "${query}" failed: ${err instanceof Error ? err.message : String(err)}. Try again later.`, failed: true };
       }
       if (generation !== this.singGeneration) return { text: 'Cancelled: another song was requested.' };
-      // 只对超长候选现查 view：多 P 合集保留可选分 P，单 P 超长（含查询失败）直接跳过。
-      const classified = await classifyOverlongHits(hits, this.bili.view);
+      // 只对超长候选现查 view：多 P 合集保留可选分 P；单 P 超长也保留为硬拦截候选
+      // （标「太长啦」，先问用户：确认后 confirm=true 直接翻唱，不必先试听；想先听就 preview=true）。
+      const classified = await classifyOverlongHits(hits, this.bili.view, { keepOverlong: true });
       if (generation !== this.singGeneration) return { text: 'Cancelled: another song was requested.' };
       const skipped = classified.skipped.length;
       const skippedNote = skipped
@@ -2668,26 +2726,39 @@ export class RvcWorld implements World {
       if (!decision.candidates.length) {
         return { text: `I couldn't find anything for "${query}" on Bilibili. Try another song name later.${skippedNote}` };
       }
-      // 脚本只过滤硬风险（partial / 教程 / 切片等）；其余候选交给模型结合对话判断。
+      const hint = decision.confident ? '' : `\nScript hint: ${decision.reason}; treat it as a hint, not a decision.`;
+      // 试听模式：拿不准 / 被硬性拦截的候选（partial / 教程 / 切片 / 超长等）都可以听，原样全部列出。
+      if (preview) {
+        return {
+          text: `Here are the Bilibili results for "${query}", best match first, for a preview listen (no cover is made):\n${candidateLines(decision.candidates)}${skippedNote}${hint}\nDecide with the person which one they want to hear; any result can be auditioned, including ones marked with blocking warnings such as partial, tutorial/accompaniment/clip, under a minute or too long. Then call rvc_sing again with the same song, preview=true and bvid set to it. If the result is a multi-part collection, call with preview=true and that bvid but no p first to get its part list, then with p (1-based) or cid. I will download the original audio and play it through the speakers without separating or converting.`,
+        };
+      }
+      // 硬风险的候选必须由人确认：说明原因 + 问用户；确认后带 confirm=true，或先 preview=true 试听。
       const safe = decision.candidates.filter((hit) =>
         !(hit.warnings ?? []).some((warning) => isBlockingWarning(warning)));
       if (!safe.length) {
         return {
-          text: `Everything I found for "${query}" is a partial clip, tutorial, accompaniment or otherwise not the song itself, so I didn't pick one. Ask the person for the exact title or a different version.${skippedNote}\nResults (do not auto-start any of these):\n${candidateLines(decision.candidates)}`,
+          text: `Everything I found for "${query}" is a partial clip, tutorial, accompaniment or otherwise not the song itself, so I didn't pick one.${skippedNote}\nResults (do not auto-start any of these):\n${candidateLines(decision.candidates)}\nEach note explains what is wrong and includes the exact plain phrase to say to the person. Tell the person the reason in friendly everyday words, then ask whether they still want it. Only after they explicitly confirm they still want it, call rvc_sing again with the same song, that bvid and confirm=true to make the cover — they do NOT need to listen first. Listening is optional: if they want to hear the original first, call again with that bvid and preview=true (no cover, plays the original). Never start one of these without the person's confirmation.`,
         };
       }
-      const hint = decision.confident ? '' : `\nScript hint: ${decision.reason}; treat it as a hint, not a decision.`;
       return {
-        text: `Here are the Bilibili results for "${query}", best match first. Each line says how well the title matches and what to watch out for:\n${candidateLines(safe)}${skippedNote}${hint}\nDecide from the person's request and the conversation. If one result is clearly the song they meant and has no blocking warning (partial, bad-title, clickbait, short, missing-qualifier or overlong), call rvc_sing again with that bvid. If several versions or artists could fit, show 2-4 numbered options and ask which one. Never auto-start a partial, tutorial, accompaniment, clip or overlong result. If a result is described as a multi-part collection, call rvc_sing again with the same bvid but no p to get its part list, then call once more with bvid and p (1-based) or cid to download just that part.`,
+        text: `Here are the Bilibili results for "${query}", best match first. Each line says how well the title matches and what to watch out for:\n${candidateLines(decision.candidates)}${skippedNote}${hint}\nDecide from the person's request and the conversation. A result with a blocking warning (partial, bad-title, clickbait, short, missing-qualifier or overlong) must never be auto-started: explain the reason to the person in plain, friendly words first (for example "标题只是包含歌名，可能不是同一首歌" / "标题看着像伴奏、教程或片段" / "标题像标题党" / "视频不到一分钟，像片段" / "太长啦" / "少了你要的歌手或版本"), then ask whether they still want it. Only if they explicitly confirm they still want it, call rvc_sing again with that bvid and confirm=true — that is enough, they do NOT need to listen first. Listening is optional: if they want to hear the original first, call again with that bvid and preview=true. If one result is clearly the song they meant and has no blocking warning, call rvc_sing again with that bvid right away. If several versions or artists could fit, show 2-4 numbered options and ask which one. If a result is described as a multi-part collection, call rvc_sing again with the same bvid but no p to get its part list, then call once more with bvid and p (1-based) or cid to download just that part.`,
       };
     }
     // 已经选定了具体一条：按 BV 号直接下载，不再重新搜索。
-    // 上一次搜索里标了硬风险的候选（partial / 教程 / 切片等）不允许借 bvid 绕过。
+    // 上一次搜索里标了硬风险的候选（partial / 教程 / 切片等）不允许借 bvid 绕过；
+    // 试听只下载原声、二次确认（confirm）是用户明确点头，这两种情况都不拦。
     const known = this.lastBiliCandidates.find((hit) => hit.bvid === bvid);
-    const blocked = (known?.warnings ?? []).filter((warning) => isBlockingWarning(warning));
+    const blocked = preview || confirm
+      ? []
+      : (known?.warnings ?? []).filter((warning) => isBlockingWarning(warning));
     if (blocked.length) {
+      const reasons = blocked
+        .map((warning) => `${warning}: ${warningText(warning)}; say to the person: "${warningZh(warning)}"`)
+        .join(' | ');
+      const extra = requestedPage ? ` and p ${requestedPage}` : '';
       return {
-        text: `That Bilibili result is marked ${blocked.join(', ')}, so it isn't safe to auto-start. Ask the person for the exact song or a different version.`,
+        text: `That Bilibili result is marked ${blocked.join(', ')}, so it isn't safe to auto-start (${reasons}). Tell the person why in plain, friendly words and ask whether they still want it. Only if they explicitly confirm they still want it, call rvc_sing again with the same song, bvid ${bvid}${extra} and confirm=true — that is enough, they do NOT need to listen first. Listening is optional: if they would like to hear the original first, call again with bvid ${bvid} and preview=true.`,
       };
     }
     // 多 P 合集：先拿分 P 列表。优先用上次搜索缓存的，没有再查一次 view；
@@ -2703,7 +2774,7 @@ export class RvcWorld implements World {
     let chosenCid = requestedCid;
     let chosenPage: BiliPage | undefined;
     if (!chosenCid && !requestedPage && (pages?.length ?? 0) > 1) {
-      return { text: multiPartPrompt(song || bvid, bvid, pages!) };
+      return { text: multiPartPrompt(song || bvid, bvid, pages!, preview, confirm) };
     }
     if (!chosenCid && requestedPage) {
       if (!pages?.length) {
@@ -2726,14 +2797,17 @@ export class RvcWorld implements World {
       chosenCid = chosenPage.cid;
     }
     if (!chosenPage && chosenCid) chosenPage = pages?.find((page) => page.cid === chosenCid);
-    if (chosenPage && chosenPage.durationSec > OVERLONG_SEC) {
+    if (chosenPage && chosenPage.durationSec > OVERLONG_SEC && !preview && !confirm) {
       return { text: partTooLongText(chosenPage) };
     }
     // 生成链路需要引擎：停着就先拉起并等就绪，最多 90 秒；拉不起来把原因直接回给模型。
-    const ready = await this.ensureReadyForTool();
-    if (!ready.ok) {
-      this.recordAutoSingFailure('convert', query, new Error(`the RVC engine did not start: ${ready.reason}`));
-      return { text: `I couldn't start the RVC engine, so I can't make "${query}" right now: ${ready.reason}.`, failed: true };
+    // 试听只下载原声并播放，不分离也不变声，不需要引擎。
+    if (!preview) {
+      const ready = await this.ensureReadyForTool();
+      if (!ready.ok) {
+        this.recordAutoSingFailure('convert', query, new Error(`the RVC engine did not start: ${ready.reason}`));
+        return { text: `I couldn't start the RVC engine, so I can't make "${query}" right now: ${ready.reason}.`, failed: true };
+      }
     }
     // 先把音频下下来：下载失败要当场回原因，别让用户等几分钟后才发现没下成。
     const download = await this.downloadBiliCandidates(
@@ -2760,6 +2834,30 @@ export class RvcWorld implements World {
       return { text: 'Cancelled: another song was requested.' };
     }
     const displayTitle = wantedTitle || download.title || query;
+    if (preview) {
+      const id = this.beginPlayback(displayTitle, 'preview', false);
+      try {
+        const { durationSec } = await player.playFile(download.source, {
+          onEnded: () => {
+            rmSync(download.source, { force: true });
+            this.finishPlayback(id);
+          },
+        });
+        this.updatePlaybackDuration(id, durationSec);
+        this.log?.info('桌宠试听：播放 B 站原声', { title: displayTitle, seconds: durationSec, bvid });
+        const part = chosenPage ? ` and p ${chosenPage.page}` : '';
+        return {
+          text: `Playing a preview of the original "${displayTitle}" from Bilibili — not a cover, nothing was saved, ${clock(durationSec)} long. Ask the person whether this is the version they want; if so, call rvc_sing again with the same song and bvid ${bvid}${part} (without preview) to make a cover.`,
+        };
+      } catch (err) {
+        rmSync(download.source, { force: true });
+        this.finishPlayback(id, 'failed to start', false);
+        return {
+          text: `I downloaded "${displayTitle}" but it wouldn't play on this computer: ${err instanceof Error ? err.message : String(err)}.`,
+          failed: true,
+        };
+      }
+    }
     this.startAutoSing(generation, displayTitle, kind, download.source, player, forQq);
     const spoken = displayTitle;
     return {
@@ -3406,6 +3504,7 @@ export class RvcWorld implements World {
       return this.status();
     }
     if (method === 'biliSearch') return this.biliSearch(args);
+    if (method === 'biliPreview') return this.biliPreviewFromPanel(args);
     if (method === 'rangeConvert') {
       this.beginJob('range', args);
       return this.status();
@@ -3949,7 +4048,14 @@ function candidateLines(candidates: SearchHit[]): string {
     const notes: string[] = [];
     if (hit.matchLevel === 'exact') notes.push('the title matches exactly');
     else if (hit.matchLevel === 'suffix') notes.push('the title is the song plus a version or artist tag');
-    for (const warning of hit.warnings ?? []) notes.push(warningText(warning));
+    for (const warning of hit.warnings ?? []) {
+      // 硬性拦截再附一句可直接转告用户的中文原因。
+      notes.push(isBlockingWarning(warning)
+        ? `${warningText(warning)} — say to the person: "${warningZh(warning)}"`
+        : warningText(warning));
+    }
+    const blocked = (hit.warnings ?? []).some((warning) => isBlockingWarning(warning));
+    if (blocked) notes.push('needs the person\'s confirmation: call again with this bvid and confirm=true (no listening needed), or preview=true to listen first');
     if (hit.artist) notes.push(`the artist is ${hit.artist}`);
     const detail = notes.join('; ');
     const note = detail ? `. ${detail.charAt(0).toUpperCase()}${detail.slice(1)}.` : '.';
@@ -3969,19 +4075,21 @@ function partLines(pages: BiliPage[]): string {
 }
 
 /** 选定多 P 合集但还没选分 P：返回分 P 列表，要求带 p / cid 再调一次。 */
-function multiPartPrompt(query: string, bvid: string, pages: BiliPage[]): string {
+function multiPartPrompt(query: string, bvid: string, pages: BiliPage[], preview = false, confirm = false): string {
+  const extra = preview ? ' and preview=true' : confirm ? ' and confirm=true' : '';
+  const extraZh = preview ? '，并带上 preview=true' : confirm ? '，并带上 confirm=true' : '';
   return both(
-    `"${query}" is a collection with ${pages.length} parts. Tell the person which part they want, then call rvc_sing again with bvid ${bvid} and the part number (1-${pages.length}) or its cid. I will download only that part.\nParts:\n${partLines(pages)}`,
-    `「${query}」是一个合集，共 ${pages.length} 个分 P。请让用户选一个分 P，再带同一个 bvid（${bvid}）和分 P 序号（1-${pages.length}）或 cid 调一次 rvc_sing，我只下载选中的那一 P。分 P 列表：\n${partLines(pages)}`,
+    `"${query}" is a collection with ${pages.length} parts. Tell the person which part they want, then call rvc_sing again with bvid ${bvid}${extra} and the part number (1-${pages.length}) or its cid. I will download only that part.\nParts:\n${partLines(pages)}`,
+    `「${query}」是一个合集，共 ${pages.length} 个分 P。请让用户选一个分 P，再带同一个 bvid（${bvid}）${extraZh}和分 P 序号（1-${pages.length}）或 cid 调一次 rvc_sing，我只下载选中的那一 P。分 P 列表：\n${partLines(pages)}`,
   );
 }
 
-/** 选中的分 P 自身超长：拦下并说明，不下载。 */
+/** 选中的分 P 自身超长：拦下并说明，不下载；告诉用户后仍想要可带 confirm=true 或 preview=true。 */
 function partTooLongText(page: BiliPage): string {
   const minutes = Math.round(OVERLONG_SEC / 60);
   return both(
-    `Part ${page.page} ("${page.part}") is ${clock(page.durationSec)} long, over the ${minutes}-minute limit, so I didn't start it. Pick a shorter part or another song.`,
-    `第 ${page.page} P「${page.part}」有 ${clock(page.durationSec)}，超过 ${minutes} 分钟上限，所以没有开始。请换一个更短的分 P，或者另一首歌。`,
+    `Part ${page.page} ("${page.part}") is ${clock(page.durationSec)} long, over the ${minutes}-minute limit, so I didn't start it. Tell the person this part is too long in plain words. If they still want it, call rvc_sing again with the same bvid, p ${page.page} and confirm=true (no listening needed); if they want to listen first, use preview=true. Or pick a shorter part or another song.`,
+    `第 ${page.page} P「${page.part}」有 ${clock(page.durationSec)}，超过 ${minutes} 分钟上限，所以没有开始。先用大白话告诉用户这一分 P 太长啦；用户仍然想要的话，带同一个 bvid、p ${page.page} 和 confirm=true 再调一次；想先听一下就用 preview=true。也可以换一个更短的分 P，或者另一首歌。`,
   );
 }
 

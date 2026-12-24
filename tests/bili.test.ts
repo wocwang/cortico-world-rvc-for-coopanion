@@ -312,6 +312,47 @@ describe('歌名级匹配：标题里只是包含这个词不算翻唱目标', (
     expect(pick.reason).toBe('partial');
   });
 
+  it('歌名在标题中间（歌手《歌名》/ 歌手 -《歌名》）不再被误判成 partial', () => {
+    // 合集 / 录音棚类视频常见写法：歌手在前、歌名用书名号括起来、后面跟宣传语。
+    const huang = pickCandidates([
+      hit('BV1nv2CB3Ebm', '黄霄雲《此生不换》百万豪装录音棚大声听', { play: 2_000_000, durationSec: 244 }),
+    ], '此生不换');
+    expect(huang.candidates[0]!.matchLevel).toBe('suffix');
+    expect(huang.candidates[0]!.warnings).not.toContain('partial');
+    expect(huang.confident).toBe(true);
+
+    const lin = pickCandidates([
+      hit('BV1VL4y1n7cY', '【高清纯享】 林志炫 -《知否知否》 雨后清晨，看昨夜花开花落 「时光音乐会」', { play: 1_000_000, durationSec: 244 }),
+    ], '知否知否');
+    expect(lin.candidates[0]!.matchLevel).toBe('suffix');
+    expect(lin.candidates[0]!.warnings).not.toContain('partial');
+    expect(lin.confident).toBe(true);
+  });
+
+  it('查询带歌手前缀时按片段找歌名，简繁差异也能对上', () => {
+    const pick = pickCandidates([
+      hit('BV1nv2CB3Ebm', '黄霄雲《此生不换》百万豪装录音棚大声听', { durationSec: 244 }),
+    ], '黄霄云 此生不换');
+    expect(pick.candidates[0]!.matchLevel).toBe('suffix');
+    expect(pick.candidates[0]!.warnings).not.toContain('partial');
+    expect(pick.confident).toBe(true);
+  });
+
+  it('没有书名号但用分隔符 / 空格隔开歌手时也认；普通包含关系仍是 partial', () => {
+    const dashed = pickCandidates([hit('BV1', '买辣椒也用券 - 起风了', { durationSec: 300 })], '起风了');
+    expect(dashed.candidates[0]!.matchLevel).toBe('suffix');
+    const spaced = pickCandidates([hit('BV2', '林志炫 知否知否', { durationSec: 300 })], '知否知否');
+    expect(spaced.candidates[0]!.matchLevel).toBe('suffix');
+    // 两词英文歌名不能把空格前那一段当成歌手，拆出 Remember 算 partial。
+    const pick = pickCandidates([hit('BV3', 'Always Remember', { durationSec: 300 })], 'Remember');
+    expect(pick.candidates[0]!.matchLevel).toBe('partial');
+    // 多个书名号是串烧 / 歌单，不按同名单曲放行。
+    const medley = pickCandidates([
+      hit('BV4', '【凉凉哥】《凉凉》、《知否知否》、《梦一场》。他还有两个人的声音', { durationSec: 300 }),
+    ], '知否知否');
+    expect(medley.candidates[0]!.matchLevel).toBe('partial');
+  });
+
   it('同名不同歌手：让用户按歌手选，不替他猜', () => {
     const pick = pickCandidates([
       hit('BV1', '晴天 周杰伦 官方MV', { play: 9_000_000 }),
@@ -499,6 +540,21 @@ describe('多 P 合集与单 P 超长', () => {
     const result = await classifyOverlongHits(hits, undefined);
     expect(result.hits).toEqual(hits);
     expect(result.skipped).toEqual([]);
+  });
+
+  it('keepOverlong 保留单 P 超长候选（试听用），view 失败也保留', async () => {
+    const view = async () => ({
+      title: '超长单曲',
+      durationSec: 7200,
+      pages: [{ cid: 333, page: 1, part: '超长单曲', durationSec: 7200 }],
+    });
+    const result = await classifyOverlongHits([long('BVSINGLE', '超长单曲')], view, { keepOverlong: true });
+    expect(result.hits.map((item) => item.bvid)).toEqual(['BVSINGLE']);
+    expect(result.skipped).toEqual([]);
+    const failed = await classifyOverlongHits([long('BVFAIL', '超长视频')], async () => {
+      throw new Error('HTTP 412');
+    }, { keepOverlong: true });
+    expect(failed.hits.map((item) => item.bvid)).toEqual(['BVFAIL']);
   });
 
   it('多 P 不因「合集」被标 bad-title / overlong，但仍提示 multi-part', () => {

@@ -336,6 +336,7 @@ const VIEW_SPACING_MS = 250;
 export async function classifyOverlongHits(
   hits: SearchHit[],
   view: BiliClient['view'],
+  opts: { keepOverlong?: boolean } = {},
 ): Promise<{ hits: SearchHit[]; skipped: SearchHit[] }> {
   if (!view) return { hits, skipped: [] };
   const targets = hits.filter((hit) => isOverlong(hit));
@@ -359,7 +360,12 @@ export async function classifyOverlongHits(
   for (const hit of hits) {
     const info = results.get(hit.bvid);
     if (!info) { kept.push(hit); continue; }
-    if (info instanceof Error) { skipped.push(hit); continue; }
+    if (info instanceof Error) {
+      // 试听模式保留超长候选（只下载原声听一下，不做分离 / 变声），让用户自己决定。
+      if (opts.keepOverlong) kept.push(hit);
+      else skipped.push(hit);
+      continue;
+    }
     const pages = info.pages ?? [];
     if (pages.length > 1) {
       kept.push({
@@ -368,6 +374,8 @@ export async function classifyOverlongHits(
         pages: pages.map((page) => ({ ...page, overlong: page.durationSec > OVERLONG_SEC })),
         partCount: pages.length,
       });
+    } else if (opts.keepOverlong) {
+      kept.push({ ...hit, durationSec: info.durationSec || hit.durationSec });
     } else {
       skipped.push(hit);
     }
@@ -420,17 +428,27 @@ export function artistOf(title: string, base: string, query = ''): string {
 const LEVEL_RANK: Record<SongMatchLevel, number> = { exact: 3, suffix: 2, partial: 1, none: 0 };
 
 /**
- * 歌名级匹配取「对歌名」和「对整条查询」中更好的那个：整名查询（Remember me）也要算同名。
- * 歌名部分也一起返回：猜歌手时要用真正命中的那一段，否则「Always Remember Us This Way」
- * 会从歌名后面的 Remember 里猜出个假歌手。
+ * 歌名级匹配取「对歌名」「对整条查询」以及查询里各片段中更好的那个：整名查询（Remember me）
+ * 也要算同名；查询是「歌手 + 歌名」时（如「黄霄云 此生不换」）第一段是歌手，真正对得上标题的
+ * 是后面的歌名片段。歌名部分也一起返回：猜歌手时要用真正命中的那一段，否则
+ * 「Always Remember Us This Way」会从歌名后面的 Remember 里猜出个假歌手。
  */
-function matchOf(title: string, base: string, full: string): { level: SongMatchLevel; name: string } {
-  const levelBase = songMatchLevel(title, base);
-  const levelWhole = full && full !== base ? songMatchLevel(title, full) : 'none';
-  const better = LEVEL_RANK[levelWhole] > LEVEL_RANK[levelBase];
-  const level = better ? levelWhole : levelBase;
-  const baseFailed = levelBase === 'partial' || levelBase === 'none';
-  const name = baseFailed && (levelWhole === 'exact' || levelWhole === 'suffix') ? full : base;
+function matchOf(
+  title: string,
+  base: string,
+  full: string,
+  tokens: string[] = [],
+): { level: SongMatchLevel; name: string } {
+  const queries = [...new Set([base, full, ...tokens].filter((q) => q))];
+  let level: SongMatchLevel = 'none';
+  let name = base;
+  for (const q of queries) {
+    const next = songMatchLevel(title, q);
+    if (LEVEL_RANK[next] > LEVEL_RANK[level]) {
+      level = next;
+      name = q;
+    }
+  }
   return { level, name };
 }
 
@@ -451,7 +469,7 @@ export function rankHits(hits: SearchHit[], keyword: string, excludeWords = ''):
       const plain = norm(hit.title);
       const author = norm(hit.author);
       const corpus = corpusOf(hit);
-      const match = matchOf(hit.title, base, fullPhrase);
+      const match = matchOf(hit.title, base, fullPhrase, tokens);
       const level = match.level;
       let score = 0;
       let hitCount = 0;
@@ -498,7 +516,7 @@ export function rankHits(hits: SearchHit[], keyword: string, excludeWords = ''):
 export function pickCandidates(hits: SearchHit[], keyword: string, limit = 6): BiliPick {
   const ranked = rankHits(hits, keyword);
   const { tokens, qualifiers, full: fullPhrase, suffixIntent, base } = splitQuery(keyword);
-  const levelOf = (hit: SearchHit): SongMatchLevel => hit.matchLevel ?? matchOf(hit.title, base, fullPhrase).level;
+  const levelOf = (hit: SearchHit): SongMatchLevel => hit.matchLevel ?? matchOf(hit.title, base, fullPhrase, tokens).level;
   const hasAll = (hit: SearchHit, want: string[]): boolean => {
     const corpus = corpusOf(hit);
     return want.length > 0 && want.every((t) => corpus.includes(t));
