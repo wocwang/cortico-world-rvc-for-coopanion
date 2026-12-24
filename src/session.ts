@@ -137,8 +137,12 @@ export interface RefineSession {
     file?: string;
     bytes?: number;
   };
-  /** `back` 只在拆主唱开启时存在（和声分轨，相对会话目录）。 */
-  stems: { vocals: string; inst: string; back?: string };
+  /**
+   * `vocals` 是去混响后的干声（进 RVC 的轨，调音台称 dry）；`back` 只在拆主唱开启时存在。
+   * `orig` / `full` / `lead` 是调音台六层频谱的额外留存（原曲 / 含和声人声 / 去混响前主唱），
+   * 旧会话没有这几个字段。
+   */
+  stems: { vocals: string; inst: string; back?: string; orig?: string; full?: string; lead?: string };
   converted: {
     path: string;
     sampleRate: number;

@@ -209,3 +209,29 @@
 .rvc-switch input:checked ~ .rvc-switch-knob { background: var(--accent, #4a9eff); }
 .rvc-switch input:checked ~ .rvc-switch-knob::after { left: .85em; opacity: 1; }
 .rvc-switch input:checked ~ .rvc-switch-text { color: var(--accent, #4a9eff); font-weight: 600; }
+
+/* 调音台：宿主 WebUI 的 mixer 面板挂载后铺满浏览器视口，盖住宿主侧栏。 */
+.rvc-mixer {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg, #14161a);
+  color: var(--ink, #eaeaea);
+  overflow: hidden;
+}
+.rvc-mixer-bar {
+  display: flex;
+  align-items: center;
+  gap: .75em;
+  padding: .55em 1em;
+  border-bottom: 1px solid var(--line-2, rgba(127, 127, 127, .28));
+  background: var(--sheet, #1f2126);
+}
+.rvc-mixer-title { font-size: 1.05em; }
+.rvc-mixer-sub { font-size: .85em; opacity: .65; overflow-wrap: anywhere; }
+.rvc-mixer-grow { flex: 1; }
+.rvc-mixer-body { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 1em; overflow: auto; }
+.rvc-mixer-state { margin: 1em auto; opacity: .8; text-align: center; }
+.rvc-mixer-state.is-bad { color: var(--danger, var(--bad, #c0392b)); opacity: 1; }

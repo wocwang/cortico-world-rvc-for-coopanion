@@ -217,10 +217,11 @@ describe('默认音色回落', () => {
 });
 
 describe('World 面板数据面', () => {
-  it('声明四个面板，配置组交给框架', async () => {
+  it('声明五个面板（含调音台），配置组交给框架', async () => {
     const { world } = await makeWorld();
     const decl = world.webUi('zh');
-    expect(decl.panels?.map((p) => p.id)).toEqual(['service', 'convert', 'cover', 'voices']);
+    expect(decl.panels?.map((p) => p.id)).toEqual(['service', 'convert', 'cover', 'mixer', 'voices']);
+    expect(decl.panels?.find((p) => p.id === 'mixer')?.title).toBe('调音台');
     expect(decl.config?.map((g) => g.id)).toEqual(['world:rvc', 'world:rvc:advanced', 'world:rvc:defaults', 'world:rvc:service']);
     expect(world.webUi('en').panels?.[0]?.title).toBe('Service');
   });
@@ -656,6 +657,55 @@ describe('母带 / 音高 / A/B 的数据面', () => {
 
     const selected = (await invoke('refineState', [id])) as { session: RefineSession | null };
     expect(selected.session?.id).toBe(id);
+  });
+});
+
+describe('调音台分轨留存', () => {
+  const coverEngine = (
+    extraStems?: { orig?: boolean; full?: boolean; lead?: boolean },
+    splitLead = false,
+  ) => ({
+    ready: () => true,
+    state: () => ({ phase: 'ready', model: 'daifeiyu', detail: null }),
+    cover: async (req: { output: string }) => {
+      writeFileSync(req.output, pcm16Wav(1));
+      return { ms: 1, durationSec: 1, sampleRate: 44100, splitLead, extraStems };
+    },
+    stop: async () => undefined,
+    queue: () => 0,
+    output: () => [],
+  });
+
+  const runCover = async (engine: ReturnType<typeof coverEngine>): Promise<{ dataDir: string; id: string }> => {
+    const built = await makeWorld({ autoStart: false, keepStems: true, saveToLibrary: false });
+    installUvr(built.dataDir);
+    const input = join(built.dataDir, 'song.wav');
+    writeFileSync(input, pcm16Wav(2));
+    (built.world as unknown as { engine: unknown }).engine = engine;
+    await built.invoke('cover', ['song.wav', '', { path: input, format: 'wav' }]);
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+      const s = (await built.invoke('state')) as State;
+      if (s.job?.phase === 'done') break;
+      if (s.job?.phase === 'error') throw new Error(s.job.error ?? 'cover failed');
+    }
+    const list = (await built.invoke('refineState', ['', 'list'])) as { sessions: Array<{ id: string }> };
+    return { dataDir: built.dataDir, id: list.sessions[0]!.id };
+  };
+
+  it('worker 额外留下的 orig / full / lead 写进会话记录', async () => {
+    const { dataDir, id } = await runCover(coverEngine({ orig: true, full: true, lead: true }, true));
+    const rec = readSession(dataDir, id)!;
+    expect(rec.stems).toEqual({
+      vocals: 'stems/vocals.wav', inst: 'stems/inst.wav', back: 'stems/back.wav',
+      orig: 'stems/orig.wav', full: 'stems/full.wav', lead: 'stems/lead.wav',
+    });
+  });
+
+  it('旧 worker 不回 extraStems 时保持原来的分轨记录', async () => {
+    const { dataDir, id } = await runCover(coverEngine(undefined, true));
+    const rec = readSession(dataDir, id)!;
+    expect(rec.stems).toEqual({ vocals: 'stems/vocals.wav', inst: 'stems/inst.wav', back: 'stems/back.wav' });
   });
 });
 

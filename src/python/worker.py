@@ -2642,6 +2642,9 @@ def main() -> int:
                 print("[rvc] RVC 只读 lead（%.2f 秒）；back（%.2f 秒）不进入模型，仅按 %.2f 回混"
                       % (lead.shape[1] / 44100.0, back.shape[1] / 44100.0, back_gain), file=sys.stderr)
 
+        # 调音台「主唱」层：去混响前的主唱；去混响会换掉 lead，先留一份引用。
+        lead_before_dereverb = lead
+
         # 去混响：在拆主唱 / rescue 之后、写 stems/vocals.wav 与进 RVC 之前处理 lead。
         # splitLead 关闭时 lead 就是整条 vocals，因此清唱模式同样生效。
         # 任何失败（权重缺失、显存不足、CUDA 不可用、推理异常）都保留原始 lead 继续出成品。
@@ -2709,6 +2712,25 @@ def main() -> int:
         except Exception:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "stage": "convert", "error": "写出人声失败：%s" % traceback.format_exc()[-800:]})
             return
+
+        # 调音台六层频谱的额外留存：原曲 / 人声（含和声）/ 去混响前主唱。
+        # 现有逻辑只读 stems/vocals.wav（干声）；这里写失败只降级这几层，不让整首翻唱失败。
+        extra_stems = {"orig": False, "full": False, "lead": False}
+        if stem_dir:
+            extra_targets = (
+                ("orig", os.path.join(stem_dir, "stems", "orig.wav"), mix),
+                ("full", os.path.join(stem_dir, "stems", "full.wav"), full_vocals),
+                # 去混响没生效时主唱和干声是同一条，不重复写；调音台用 vocals.wav 代替。
+                ("lead", os.path.join(stem_dir, "stems", "lead.wav"), lead_before_dereverb if dereverb_applied else None),
+            )
+            for extra_name, extra_path, extra_data in extra_targets:
+                if extra_data is None:
+                    continue
+                try:
+                    sf.write(extra_path, np.asarray(extra_data).T, 44100, subtype="PCM_16")
+                    extra_stems[extra_name] = True
+                except Exception as error:
+                    print("[rvc] 留存分轨 %s 失败（不影响成品）：%s" % (extra_name, str(error)[:200]), file=sys.stderr)
 
         # 本次请求的开关与跟踪器：自动定调与真正转换必须用同一个 f0 跟踪器。
         silence_gate_on = _req_switch(req, "silenceGate", "RVC_SILENCE_GATE", "1")
@@ -2909,6 +2931,7 @@ def main() -> int:
             "silenceChunk": silence_chunk_on,
             "f0OctaveFix": octave_fix_on,
             "f0ForcedFrames": forced_frames,
+            "extraStems": extra_stems,
         })
 
     def reconvert(req: dict) -> None:

@@ -418,6 +418,8 @@ export interface ConvertDone {
   leadRescueSec?: number;
   /** 拆主唱回退原因；为空表示没有降级。 */
   splitNote?: string;
+  /** 调音台额外留存的分轨（会话模式才会写）：原曲 / 含和声人声 / 去混响前主唱。 */
+  extraStems?: { orig?: boolean; full?: boolean; lead?: boolean };
   /** 这次是否实际做了去混响（开关关、权重缺失或失败时为 false）。 */
   dereverb?: boolean;
   /** 去混响实际使用的强度；没处理时为 0。 */
@@ -987,6 +989,13 @@ export class RvcEngine {
           leadBackRatioDb: typeof msg.leadBackRatioDb === 'number' ? msg.leadBackRatioDb : undefined,
           leadRescueSec: typeof msg.leadRescueSec === 'number' ? msg.leadRescueSec : undefined,
           splitNote: typeof msg.splitNote === 'string' && msg.splitNote ? msg.splitNote : undefined,
+          extraStems: msg.extraStems && typeof msg.extraStems === 'object'
+            ? {
+              orig: (msg.extraStems as Record<string, unknown>).orig === true,
+              full: (msg.extraStems as Record<string, unknown>).full === true,
+              lead: (msg.extraStems as Record<string, unknown>).lead === true,
+            }
+            : undefined,
           dereverb: msg.dereverb === true,
           dereverbStrength: typeof msg.dereverbStrength === 'number' ? msg.dereverbStrength : undefined,
           dereverbMs: typeof msg.dereverbMs === 'number' ? msg.dereverbMs : undefined,

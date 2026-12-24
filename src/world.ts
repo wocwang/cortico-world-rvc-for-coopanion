@@ -598,6 +598,7 @@ export class RvcWorld implements World {
         { id: 'service', title: t.serviceTitle, description: t.serviceHint, getMethods: ['state'] },
         { id: 'convert', title: t.convertTitle, description: t.convertHint, getMethods: ['state'] },
         { id: 'cover', title: t.coverTitle, description: t.coverHint, getMethods: ['state', 'refineState', 'libraryState'] },
+        { id: 'mixer', title: t.mixerTitle, description: t.mixerHint, getMethods: [] },
         { id: 'voices', title: t.voicesTitle, description: t.voicesHint, getMethods: ['state', 'voices'] },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
@@ -1269,6 +1270,9 @@ export class RvcWorld implements World {
             vocals: 'stems/vocals.wav',
             inst: 'stems/inst.wav',
             ...(done.splitLead ? { back: 'stems/back.wav' } : {}),
+            ...(done.extraStems?.orig ? { orig: 'stems/orig.wav' } : {}),
+            ...(done.extraStems?.full ? { full: 'stems/full.wav' } : {}),
+            ...(done.extraStems?.lead ? { lead: 'stems/lead.wav' } : {}),
           },
           converted: {
             path: 'vocals/conv.wav',

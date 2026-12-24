@@ -7,6 +7,8 @@
  */
 import type { WebUiClientBundle, WebUiPanel, WebUiPanelContext, WebUi, Disposable } from 'cortico/web/shared/client-panel.ts';
 import { panelText } from './text.ts';
+import { mountMixer } from './mixer/panel.ts';
+import { mixerUrl } from './mixer/route.ts';
 import { abRange, abSeek, carryPosition } from './ab.ts';
 import { actionNeedsSource, coverAction, coverDirty, type CoverAction, type CoverParams } from './dirty.ts';
 import { pitchInputLocked, type PitchMode } from './pitch-mode.ts';
@@ -1695,8 +1697,29 @@ const coverPanel: WebUiPanel = {
     // 「重新混音」已经并到上面的主按钮（按 dirty 决定只重混还是先重跑变声），这里只留会话与清理。
     const deleteBtn = ui.button(t.sessionDelete, { size: 'sm', onClick: () => void deleteCurrent() });
     const cleanupBtn = ui.button(t.sessionCleanup, { size: 'sm', onClick: () => void cleanup() });
+    const mixerBtn = ui.button(t.mixerOpen, { variant: 'primary', size: 'sm', onClick: () => openMixer() });
+    mixerBtn.title = t.mixerOpenNeedSession;
     const refineActs = ui.actions();
-    refineActs.append(deleteBtn, cleanupBtn);
+    refineActs.append(mixerBtn, deleteBtn, cleanupBtn);
+
+    /** 在系统浏览器的新标签页打开全屏调音台（宿主 WebUI 的 mixer 面板路由）。 */
+    function openMixer(): void {
+      if (!selectedId) {
+        msg.textContent = t.mixerOpenNeedSession;
+        msg.classList.add('bad');
+        return;
+      }
+      // 必须在点击回调里同步调用 window.open，异步之后再开会触发弹窗拦截。
+      const opened = window.open(mixerUrl(window.location, selectedId), '_blank');
+      if (!opened) {
+        msg.textContent = t.mixerOpenBlocked;
+        msg.classList.add('bad');
+        return;
+      }
+      try { opened.opener = null; } catch { /* 跨站策略可能不允许改 */ }
+      msg.textContent = '';
+      msg.classList.remove('bad');
+    }
 
     const refineDisk = ui.h('div', 'rvc-detail');
     const refineLine = ui.h('div', 'rvc-detail');
@@ -3143,6 +3166,7 @@ const coverPanel: WebUiPanel = {
       masterBtn.disabled = busy || !session || !session.outputs.length;
       deleteBtn.disabled = busy || !session;
       cleanupBtn.disabled = busy;
+      mixerBtn.disabled = !session;
       if (!selectedId) {
         pitchData = null;
         pitchKey = '';
@@ -5291,12 +5315,17 @@ const voicesPanel: WebUiPanel = {
   },
 };
 
+const mixerPanel: WebUiPanel = {
+  mount(ctx) { mountMixer(ctx); },
+};
+
 const bundle: WebUiClientBundle = {
   panels: {
     cover: coverPanel,
     convert: convertPanel,
     voices: voicesPanel,
     service: servicePanel,
+    mixer: mixerPanel,
   },
 };
 export default bundle;
