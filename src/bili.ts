@@ -31,7 +31,7 @@
  */
 import { writeFile } from 'node:fs/promises';
 import {
-  isRendition, isSuffixMarker, norm, renditionKinds, songCoreText, songMatchLevel, splitQuery, stripTags, tailAfter,
+  isRendition, isSuffixMarker, norm, renditionKinds, songCoreText, songMatchLevel, splitQuery, stripTags, tailAfter, tokensOf,
   type SongMatchLevel,
 } from './match.ts';
 
@@ -965,12 +965,37 @@ function pickPanelCandidates(
       if (Math.abs(diff) >= 0.1) return diff;
       return (b.hit.play || 0) - (a.hit.play || 0) || a.order - b.order;
     });
-  const base = plan.songHint || plan.terms[0] || plan.clean || plan.full;
+  // 歌名级匹配与桌宠点歌共用 match.ts 的同一套规则（不再用工整的相似度阈值硬切档）：
+  // 「歌手《歌名》…」「歌手 - 歌名」这类标题在面板里也应是 suffix，不再误报成「只是包含这个词」。
+  // 面板输入还可能是整条粘贴的视频标题，所以把原文、去噪声后的串与各片段都拿来试一遍。
+  const parsed = splitQuery(plan.raw);
+  const rawCore = songCoreText(plan.raw);
+  const cleanCore = songCoreText(plan.clean);
+  const fallbackName = parsed.base || plan.songHint || plan.clean || plan.full;
+  const queries = [...new Set([
+    parsed.base, parsed.full, ...parsed.tokens,
+    plan.songHint, plan.clean, rawCore, cleanCore,
+    ...tokensOf(rawCore), ...tokensOf(plan.clean),
+  ].map((q) => q.trim()).filter(Boolean))];
+  const panelMatch = (title: string, author: string): { level: SongMatchLevel; name: string } => {
+    const corpus = `${norm(title)}\u0000${norm(author)}`;
+    const termsOk = plan.terms.length === 0 || plan.terms.every((term) => corpus.includes(term));
+    let level: SongMatchLevel = 'none';
+    let name = fallbackName;
+    for (const q of queries) {
+      const next = songMatchLevel(title, q);
+      if (LEVEL_RANK[next] > LEVEL_RANK[level]) {
+        level = next;
+        name = q;
+      }
+    }
+    // 歌名对上了、但查询里点名的歌手 / 版本词在标题和 UP 主里都找不到：不能算同名命中。
+    if ((level === 'exact' || level === 'suffix') && !termsOk) level = 'partial';
+    return { level, name };
+  };
   const candidates = pool.slice(0, limit).map((item) => {
-    const level: SongMatchLevel = item.sim >= 0.85 ? 'exact'
-      : item.sim >= 0.6 ? 'suffix'
-        : item.sim >= 0.35 ? 'partial'
-          : 'none';
+    const match = panelMatch(item.hit.title, item.hit.author);
+    const level = match.level;
     const warnings: string[] = [];
     if (level === 'partial' || level === 'none') warnings.push('partial');
     if (item.junk === 'short' || (item.hit.durationSec > 0 && item.hit.durationSec < 60)) warnings.push('short');
@@ -981,19 +1006,22 @@ function pickPanelCandidates(
       score: Math.round(item.sim * 100) / 100,
       matchLevel: level,
       warnings: [...new Set(warnings)],
-      artist: artistOf(item.hit.title, base, plan.full),
+      artist: artistOf(item.hit.title, match.name, plan.full),
     };
   });
 
   if (!pool.length) return { candidates, filteredReasons, confident: false, reason: 'no-result' };
   const top = pool[0]!;
   const second = pool[1];
-  if (top.sim < 0.35) return { candidates, filteredReasons, confident: false, reason: 'weak-match' };
-  if (top.sim < 0.6) return { candidates, filteredReasons, confident: false, reason: 'partial' };
-  const blocking = (candidates[0]?.warnings ?? []).some((warning) => isBlockingWarning(warning));
+  const strong = candidates.find((item) => item.matchLevel === 'exact' || item.matchLevel === 'suffix');
+  if (!strong) {
+    // 没有一条歌名级命中：按相似度区分「完全不相关」和「只是包含 / 弱匹配」。
+    return { candidates, filteredReasons, confident: false, reason: top.sim < 0.35 ? 'weak-match' : 'partial' };
+  }
+  const blocking = (strong.warnings ?? []).some((warning) => isBlockingWarning(warning));
   if (blocking) return { candidates, filteredReasons, confident: false, reason: 'version' };
   // 多 P 合集要用户先展开选一个分 P，不能当整条视频直接生成。
-  if ((candidates[0]?.partCount ?? 0) > 1) {
+  if ((strong.partCount ?? 0) > 1) {
     return { candidates, filteredReasons, confident: false, reason: 'version' };
   }
   if (second && !second.junk

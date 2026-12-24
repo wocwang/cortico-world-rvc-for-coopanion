@@ -493,6 +493,48 @@ describe('面板搜索：分级降级与直接 BV', () => {
   });
 });
 
+describe('面板搜索：与桌宠共用歌名匹配规则', () => {
+  it('「歌手《歌名》…」类标题在面板里也判 suffix，不再误报 partial', async () => {
+    const lin: Pick<BiliClient, 'search'> = {
+      search: async () => [
+        hit('BV1VL4y1n7cY', '【高清纯享】 林志炫 -《知否知否》 雨后清晨，看昨夜花开花落 「时光音乐会」', { durationSec: 244 }),
+      ],
+    };
+    const pick = await searchBiliWithFallback(lin, '知否知否 林志炫');
+    expect(pick.candidates[0]!.matchLevel).toBe('suffix');
+    expect(pick.candidates[0]!.warnings).not.toContain('partial');
+    expect(pick.confident).toBe(true);
+
+    const huang: Pick<BiliClient, 'search'> = {
+      search: async () => [
+        hit('BV1nv2CB3Ebm', '黄霄雲《此生不换》百万豪装录音棚大声听', { durationSec: 244 }),
+      ],
+    };
+    const pick2 = await searchBiliWithFallback(huang, '此生不换');
+    expect(pick2.candidates[0]!.matchLevel).toBe('suffix');
+    expect(pick2.candidates[0]!.warnings).not.toContain('partial');
+  });
+
+  it('普通包含关系（Remember 之于 Always Remember Us This Way）在面板里仍是 partial', async () => {
+    const client: Pick<BiliClient, 'search'> = {
+      search: async () => [hit('BV1JG4y1d7SE', 'Always Remember Us This Way', { durationSec: 200 })],
+    };
+    const pick = await searchBiliWithFallback(client, 'Remember');
+    expect(pick.candidates[0]!.matchLevel).toBe('partial');
+    expect(pick.candidates[0]!.warnings).toContain('partial');
+    expect(pick.confident).toBe(false);
+  });
+
+  it('粘贴整条视频标题仍能命中（去括号段后同名算 exact）', async () => {
+    const client: Pick<BiliClient, 'search'> = {
+      search: async () => [hit('BV1xx411c7mD', '【全曲翻唱】整个KTV最拼命的春日影', { durationSec: 200 })],
+    };
+    const pick = await searchBiliWithFallback(client, '【全曲翻唱】整个KTV最拼命的春日影');
+    expect(pick.candidates[0]!.matchLevel).toBe('exact');
+    expect(pick.confident).toBe(true);
+  });
+});
+
 describe('多 P 合集与单 P 超长', () => {
   const long = (bvid: string, title: string, durationSec = 7200): SearchHit =>
     hit(bvid, title, { durationSec });
