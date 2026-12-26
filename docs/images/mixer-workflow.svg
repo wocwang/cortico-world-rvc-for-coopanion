@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif">
+  <defs>
+    <marker id="ar" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#7fa2ff"/>
+    </marker>
+    <marker id="ar2" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#ffb347"/>
+    </marker>
+    <linearGradient id="bg2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#121a2e"/>
+      <stop offset="1" stop-color="#0b1120"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="560" fill="url(#bg2)"/>
+  <text x="28" y="36" fill="#e8f0ff" font-size="18" font-weight="700">调音台主流程：编辑 → 未重唱 → 重跑 → 另存</text>
+
+  <!-- 行 1 -->
+  <rect x="28" y="66" width="220" height="112" rx="12" fill="#16203a" stroke="#2c3d66"/>
+  <text x="44" y="90" fill="#8fb4ff" font-size="13" font-weight="700">① 打开调音台</text>
+  <text x="44" y="112" fill="#cfe0ff" font-size="11">翻唱页「打开调音台」</text>
+  <text x="44" y="130" fill="#cfe0ff" font-size="11">或「最近翻唱 → 继续编辑」</text>
+  <text x="44" y="152" fill="#7f92b8" font-size="10">在新标签页打开；空选时进</text>
+  <text x="44" y="166" fill="#7f92b8" font-size="10">左侧「最近翻唱」选会话</text>
+  <line x1="250" y1="122" x2="290" y2="122" stroke="#7fa2ff" stroke-width="2" marker-end="url(#ar)"/>
+
+  <rect x="296" y="66" width="230" height="112" rx="12" fill="#16203a" stroke="#2c3d66"/>
+  <text x="312" y="90" fill="#8fb4ff" font-size="13" font-weight="700">② 选会话与成品</text>
+  <text x="312" y="112" fill="#cfe0ff" font-size="11">侧栏「本会话成品」列出各版本</text>
+  <text x="312" y="130" fill="#cfe0ff" font-size="11">点某条 → 切当前成品</text>
+  <text x="312" y="152" fill="#7f92b8" font-size="10">每条的曲线独立：画布与左上</text>
+  <text x="312" y="166" fill="#7f92b8" font-size="10">角变调恢复成该成品的快照</text>
+  <line x1="528" y1="122" x2="568" y2="122" stroke="#7fa2ff" stroke-width="2" marker-end="url(#ar)"/>
+
+  <rect x="574" y="66" width="250" height="112" rx="12" fill="#16203a" stroke="#2c3d66"/>
+  <text x="590" y="90" fill="#8fb4ff" font-size="13" font-weight="700">③ 编辑曲线 / 变调 / 音色</text>
+  <text x="590" y="112" fill="#cfe0ff" font-size="11">拖音符改音高、拖空白框选、</text>
+  <text x="590" y="130" fill="#cfe0ff" font-size="11">画笔 / 剪刀、左上角 ± 变调</text>
+  <text x="590" y="152" fill="#7f92b8" font-size="10">编辑实时保存到会话与当前成品</text>
+  <text x="590" y="166" fill="#7f92b8" font-size="10">的曲线快照（切走再回来还在）</text>
+  <line x1="826" y1="122" x2="866" y2="122" stroke="#7fa2ff" stroke-width="2" marker-end="url(#ar)"/>
+
+  <rect x="872" y="66" width="300" height="112" rx="12" fill="#2a2038" stroke="#8a5a1e"/>
+  <text x="888" y="90" fill="#ffd48a" font-size="13" font-weight="700">④ 右上角亮起「未重唱」</text>
+  <text x="888" y="112" fill="#ffe7bd" font-size="11">画布最新改动还没重跑写入当前成品</text>
+  <text x="888" y="130" fill="#ffe7bd" font-size="11">此时试听仍是旧的已渲染音频</text>
+  <text x="888" y="152" fill="#c9a97a" font-size="10">曲线 / 变调 / 音色任一待写入都会亮</text>
+
+  <!-- 下折箭头 -->
+  <path d="M1022,180 C1022,214 1022,214 1022,238" fill="none" stroke="#ffb347" stroke-width="2" marker-end="url(#ar2)"/>
+
+  <!-- 行 2 -->
+  <rect x="872" y="246" width="300" height="116" rx="12" fill="#16203a" stroke="#2c3d66"/>
+  <text x="888" y="270" fill="#8fb4ff" font-size="13" font-weight="700">⑤ 点「重跑改动」</text>
+  <text x="888" y="292" fill="#cfe0ff" font-size="11">只改曲线 → 只重跑改动片段</text>
+  <text x="888" y="310" fill="#cfe0ff" font-size="11">换音色 / 改调 → 整首重跑</text>
+  <text x="888" y="328" fill="#7f92b8" font-size="10">结果原地覆盖当前成品（#N 不变），</text>
+  <text x="888" y="342" fill="#7f92b8" font-size="10">旧版音频留作 .prev 上一版</text>
+  <line x1="870" y1="304" x2="830" y2="304" stroke="#7fa2ff" stroke-width="2" marker-end="url(#ar)"/>
+
+  <rect x="574" y="246" width="250" height="116" rx="12" fill="#16203a" stroke="#2c3d66"/>
+  <text x="590" y="270" fill="#8fb4ff" font-size="13" font-weight="700">⑥ 完成浮窗 + 未重唱消失</text>
+  <text x="590" y="292" fill="#cfe0ff" font-size="11">底部自动淡出提示「已更新当前成品」</text>
+  <text x="590" y="310" fill="#cfe0ff" font-size="11">伴奏按整体变调同步移调</text>
+  <text x="590" y="332" fill="#7f92b8" font-size="10">失败显示红色浮窗与原因</text>
+  <line x1="572" y1="304" x2="532" y2="304" stroke="#7fa2ff" stroke-width="2" marker-end="url(#ar)"/>
+
+  <rect x="296" y="246" width="230" height="116" rx="12" fill="#16203a" stroke="#2c3d66"/>
+  <text x="312" y="270" fill="#8fb4ff" font-size="13" font-weight="700">⑦ 对比与保留版本</text>
+  <text x="312" y="292" fill="#cfe0ff" font-size="11">A/B：默认 A=上一版(.prev)</text>
+  <text x="312" y="310" fill="#cfe0ff" font-size="11">B=当前成品，也可下拉任选</text>
+  <text x="312" y="328" fill="#cfe0ff" font-size="11">「另存为成品」→ 复制新编号</text>
+  <text x="312" y="344" fill="#cfe0ff" font-size="11">并切为当前，原版冻结保留</text>
+
+  <!-- 底部附加说明 -->
+  <rect x="28" y="404" width="1144" height="128" rx="12" fill="#101a30" stroke="#2c3d66"/>
+  <text x="48" y="432" fill="#8fb4ff" font-size="13" font-weight="700">其它常用入口</text>
+  <text x="48" y="458" fill="#cfe0ff" font-size="11">• 左栏「重新混音」：只重混不变声（变调/音色有待写入改动时先提示先重跑改动）</text>
+  <text x="48" y="478" fill="#cfe0ff" font-size="11">• 左栏「重新分离并翻唱」：整首重跑（分离→变声→混音），完成后新建会话并切过去</text>
+  <text x="48" y="498" fill="#cfe0ff" font-size="11">• 右栏「结果编辑」：选段重跑（含跟踪器）/ 音高体检 / 段落网格 / 成品 / 一键母带 / 导出 CSV</text>
+  <text x="48" y="518" fill="#cfe0ff" font-size="11">• 删除成品：侧栏行尾 ×（二次点击确认）或结果编辑→成品→删除此成品（连 .prev 一起删）</text>
+</svg>

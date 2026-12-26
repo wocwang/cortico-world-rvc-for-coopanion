@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif">
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#121a2e"/>
+      <stop offset="1" stop-color="#0b1120"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="520" fill="url(#bg3)"/>
+  <text x="28" y="38" fill="#e8f0ff" font-size="18" font-weight="700">调音台快捷键速查（按 ? 在调音台里打开帮助）</text>
+  <text x="28" y="62" fill="#7f92b8" font-size="11">提示：焦点停在下拉框 / 按钮上时会自动先移开焦点再触发快捷键；输入框打字时不抢键。</text>
+
+  <!-- 左列 -->
+  <g font-size="12">
+    <rect x="28" y="84" width="560" height="400" rx="12" fill="#101a30" stroke="#2c3d66"/>
+    <text x="48" y="114" fill="#8fb4ff" font-size="13" font-weight="700">播放与视图</text>
+
+    <rect x="48" y="130" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="107" y="149" fill="#fff" text-anchor="middle" font-size="11">空格</text>
+    <text x="180" y="148" fill="#cfe0ff" font-size="11">播放 / 暂停（有选区播选区，否则从播放头；暂停停在当前位置）</text>
+
+    <rect x="48" y="170" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="107" y="189" fill="#fff" text-anchor="middle" font-size="11">L</text>
+    <text x="180" y="188" fill="#cfe0ff" font-size="11">循环播放选中的一段</text>
+
+    <rect x="48" y="210" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="107" y="229" fill="#fff" text-anchor="middle" font-size="11">F</text>
+    <text x="180" y="228" fill="#cfe0ff" font-size="11">缩放到选中的一段；没选中就整首</text>
+
+    <rect x="48" y="250" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="107" y="269" fill="#fff" text-anchor="middle" font-size="11">← / →</text>
+    <text x="180" y="268" fill="#cfe0ff" font-size="11">时间线左右平移 15%（Shift 平移半屏）</text>
+
+    <rect x="48" y="290" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="107" y="309" fill="#fff" text-anchor="middle" font-size="11">拖到左右边缘</text>
+    <text x="180" y="308" fill="#cfe0ff" font-size="11">拖选区 / 画笔 / 橡皮 / 播放头自动前后滚动（越靠边越快）</text>
+
+    <rect x="48" y="330" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="107" y="349" fill="#fff" text-anchor="middle" font-size="11">滚轮 / Shift / Ctrl / Alt</text>
+    <text x="180" y="348" fill="#cfe0ff" font-size="11">上下移音高 / 左右平移 / 缩放时间 / 缩放音高；双击复位</text>
+
+    <rect x="48" y="370" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="107" y="389" fill="#fff" text-anchor="middle" font-size="11">Esc</text>
+    <text x="180" y="388" fill="#cfe0ff" font-size="11">依次关闭结果编辑 / 帮助 / 对音高弹窗，或取消选区（不会退出调音台）</text>
+
+    <rect x="48" y="410" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="107" y="429" fill="#fff" text-anchor="middle" font-size="11">?</text>
+    <text x="180" y="428" fill="#cfe0ff" font-size="11">打开 / 关闭快捷键帮助</text>
+  </g>
+
+  <!-- 右列 -->
+  <g font-size="12">
+    <rect x="612" y="84" width="560" height="400" rx="12" fill="#101a30" stroke="#2c3d66"/>
+    <text x="632" y="114" fill="#8fb4ff" font-size="13" font-weight="700">编辑与选区</text>
+
+    <rect x="632" y="130" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="691" y="149" fill="#fff" text-anchor="middle" font-size="11">↑ / ↓</text>
+    <text x="764" y="148" fill="#cfe0ff" font-size="11">选中的音符升 / 降 1 个半音（Shift 为 1 个八度；需先框选或 Ctrl+A）</text>
+
+    <rect x="632" y="170" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="691" y="189" fill="#fff" text-anchor="middle" font-size="11">V / 1 · B / 2 · K / 3</text>
+    <text x="764" y="188" fill="#cfe0ff" font-size="11">选择工具 / 画笔工具 / 剪刀工具</text>
+
+    <rect x="632" y="210" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="691" y="229" fill="#fff" text-anchor="middle" font-size="11">拖音符</text>
+    <text x="764" y="228" fill="#cfe0ff" font-size="11">上下改音高，按半音吸附；按住 Alt 可自由调（不吸附）</text>
+
+    <rect x="632" y="250" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="691" y="269" fill="#fff" text-anchor="middle" font-size="11">双击音符</text>
+    <text x="764" y="268" fill="#cfe0ff" font-size="11">对准最近的半音</text>
+
+    <rect x="632" y="290" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="691" y="309" fill="#fff" text-anchor="middle" font-size="11">单击</text>
+    <text x="764" y="308" fill="#cfe0ff" font-size="11">点空白 / 上方频谱 / 选区内曲线 → 取消框选并移动播放头</text>
+
+    <rect x="632" y="330" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="691" y="349" fill="#fff" text-anchor="middle" font-size="11">Ctrl+Z</text>
+    <text x="764" y="348" fill="#cfe0ff" font-size="11">撤销上一步（底部 ↶ 按钮；保留 20 步）</text>
+
+    <rect x="632" y="370" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="691" y="389" fill="#fff" text-anchor="middle" font-size="11">Ctrl+Shift+Z / Ctrl+Y</text>
+    <text x="764" y="388" fill="#cfe0ff" font-size="11">重做（底部 ↷ 按钮）</text>
+
+    <rect x="632" y="410" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="691" y="429" fill="#fff" text-anchor="middle" font-size="11">Ctrl+A</text>
+    <text x="764" y="428" fill="#cfe0ff" font-size="11">全选</text>
+
+    <rect x="632" y="450" width="118" height="28" rx="7" fill="#1d2b4d"/><text x="691" y="469" fill="#fff" text-anchor="middle" font-size="11">Delete / Backspace</text>
+    <text x="764" y="468" fill="#cfe0ff" font-size="11">恢复选中段为自动音高（J 合并选中音符）</text>
+  </g>
+  <text x="28" y="510" fill="#9fb0d0" font-size="10.5">Ctrl+C 复制选区里有人声的目标曲线 · Ctrl+V 粘到播放头（只改目标处有声音的帧）· 拖动选区边界 / 播放头靠近音符起止点自动吸附，按住 Alt 关闭吸附</text>
+</svg>
