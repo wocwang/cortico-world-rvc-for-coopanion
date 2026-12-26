@@ -8,7 +8,7 @@
  * 工具 `rvc_sing` 给桌宠 / 对话页点歌：从翻唱库按歌名或随机挑一首，写进本机声卡后回执；
  * 默认清唱，只有用户明确要翻唱 / 带伴奏才用翻唱版。
  */
-import { appendFileSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
@@ -18,7 +18,7 @@ import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, Logger, ToolDef, ToolOutcome, World, WorldHost, WorldLamp, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { clampVolume, chunkToggles, configGroups, convertDefaults as configConvertDefaults, DEFAULT_PORT, effectiveChunkMode, idleDelayMs, resolveChunkMode, resolveClipMode, RVC_DEFAULTS, RVC_ID, worldLabel, type ConvertDefaults, type RvcChunkMode, type RvcClipMode, type RvcConfigSection, type RvcF0Method, type RvcTier } from './config.ts';
 import { DERVERB_FILES, KARAOKE_FILES, MELBAND_FILES, UVR_MODEL_FILE, type PinnedFile } from './catalog.ts';
-import { RvcEngine, RvcError, parseRequestToggles, type AutoKeyInfo, type ConvertDone, type EngineState } from './engine.ts';
+import { RvcEngine, RvcError, parseRequestToggles, type AutoKeyInfo, type ConvertDone, type MixerSpecDone, type EngineState } from './engine.ts';
 import { FileSetJob, hasFile, RvcInstaller } from './install.ts';
 import { AUDIO_EXTENSIONS, readConvertJob, startConvertServer, type ConvertDeps, type ConvertJob, type ConvertServerHandle } from './server.ts';
 import { RvcVenv } from './venv.ts';
@@ -40,7 +40,10 @@ import { FfplayPlayer, type SongPlayer } from './player.ts';
 import { findSongs, pickSong } from './sing.ts';
 import { classifyOverlongHits, defaultBiliClient, isBvid, isBlockingWarning, OVERLONG_SEC, pickCandidates, searchBiliWithFallback, songTitleFromBili, type BiliClient, type BiliPage, type BiliPick, type SearchHit } from './bili.ts';
 import { RVC_TOOL_DECLS } from './tools.ts';
-import { HOARSE_DEFAULT, readHoarseTable } from './hoarse.ts';
+import { HOARSE_DEFAULT, backingShift, importHoarseTable, parseHoarseImport, readHoarseTable, tableFromCounts, writeHoarseTable } from './hoarse.ts';
+import { MIXER_LAYERS, parseLrc, resolveMixerLayer, singableRange, type MixerLayerId } from './mixer.ts';
+import { normalizeOps, parseOpsFile, serializeOpsFile, type EditOp } from './pitch-ops.ts';
+import { replaceFileSync } from './fs-retry.ts';
 import { prepareVoiceBarFile, type VoiceBarPart } from './voice-bar.ts';
 import { clock, parseWav, readWavMono, sliceWav } from './wav.ts';
 
@@ -70,6 +73,8 @@ const CONVERT_DEFAULTS_FILE = 'convert-defaults.json';
 const COVER_TOGGLES_FILE = 'cover-toggles.json';
 /** 「试听这段」单次最多回 60 秒，避免把整首 WAV 塞进面板 RPC。 */
 const PREVIEW_MAX_SEC = 60;
+/** 调音台频谱矩阵内存里最多留几层（按分轨路径 + 修改时间 + 大小命中）。 */
+const MIXER_SPEC_CACHE_MAX = 6;
 
 /** child 是否严格位于 parent 目录之内（不含 parent 本身）。 */
 function isInsideDir(child: string, parent: string): boolean {
@@ -416,6 +421,8 @@ export class RvcWorld implements World {
   /** 引擎是「闲置回收」停的（不是用户手动停）：下一条请求要能自动拉回来。 */
   private idleStopped = false;
   private idleTimer: NodeJS.Timeout | undefined;
+  /** 调音台打开期间的保活租约（毫秒时间戳）；到期或收到关闭通知后恢复 idleMinutes 回收。 */
+  private mixerLeaseUntil = 0;
   /** 正在执行 stop() 的那一小段：请求要等它结束再决定是否拉回。 */
   private idleSleep: Promise<void> | undefined;
   private launchDetail = '';
@@ -491,6 +498,10 @@ export class RvcWorld implements World {
   } | null = null;
   /** 当前打开/最近创建的分轨会话；清理与删除时据此保护。 */
   private activeSession: string | null = null;
+  /** 调音台频谱矩阵缓存（LRU，最多 MIXER_SPEC_CACHE_MAX 层）；键含分轨路径、修改时间与大小。 */
+  private readonly mixerSpecCache = new Map<string, Omit<MixerSpecDone, 'ms'>>();
+  /** 最近一次调音台「她的声音」试听临时文件；下次渲染时清理，避免 tmp 堆积。 */
+  private lastMixerPhraseFile: string | null = null;
   /** 翻唱库根目录（独立于会话，不随升级丢失）。 */
   private readonly libraryDir: string;
   /** 本机播放器：`rvc_sing` 把库里的歌写进它；原生模块用到才加载。 */
@@ -598,7 +609,6 @@ export class RvcWorld implements World {
         { id: 'service', title: t.serviceTitle, description: t.serviceHint, getMethods: ['state'] },
         { id: 'convert', title: t.convertTitle, description: t.convertHint, getMethods: ['state'] },
         { id: 'cover', title: t.coverTitle, description: t.coverHint, getMethods: ['state', 'refineState', 'libraryState'] },
-        { id: 'mixer', title: t.mixerTitle, description: t.mixerHint, getMethods: [] },
         { id: 'voices', title: t.voicesTitle, description: t.voicesHint, getMethods: ['state', 'voices'] },
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
@@ -732,7 +742,12 @@ export class RvcWorld implements World {
     this.autoSingQuery = '';
     this.playback = null;
     this.playbackId += 1;
+    this.mixerLeaseUntil = 0;
     this.cancelIdle();
+    if (this.lastMixerPhraseFile) {
+      rmSync(this.lastMixerPhraseFile, { force: true });
+      this.lastMixerPhraseFile = null;
+    }
     this.songPlayer?.close();
     this.songPlayer = null;
     this.dropBiliPreviewFiles();
@@ -776,6 +791,16 @@ export class RvcWorld implements World {
     if (!engine?.ready()) return;
     if (this.job?.phase === 'working') return;
     if (engine.queue() > 0) return;
+    const now = Date.now();
+    if (this.mixerLeaseUntil > now) {
+      // 调音台打开期间保活：只在租约到期时再检查一次（心跳会不断续租；页面被杀则租约到期后恢复回收）。
+      this.idleTimer = setTimeout(() => {
+        this.idleTimer = undefined;
+        this.armIdle();
+      }, Math.max(1000, this.mixerLeaseUntil - now));
+      this.idleTimer.unref?.();
+      return;
+    }
     this.idleTimer = setTimeout(() => { void this.sleepIdle(); }, delayMs);
     this.idleTimer.unref?.();
   }
@@ -791,7 +816,7 @@ export class RvcWorld implements World {
     this.idleTimer = undefined;
     if (this.stopped || this.engineHeld) return;
     const engine = this.engine;
-    if (!engine?.ready() || engine.queue() > 0 || this.job?.phase === 'working') {
+    if (!engine?.ready() || engine.queue() > 0 || this.job?.phase === 'working' || this.mixerLeaseUntil > Date.now()) {
       this.armIdle();
       return;
     }
@@ -1078,6 +1103,8 @@ export class RvcWorld implements World {
     if (!engine) throw new RvcError('unavailable', 'RVC 引擎未启动');
     // 面板改成宿主文件框传路径：整首歌几十 MB，base64 进 invoke 会撞请求体上限（413）。
     const sourcePath = typeof raw.path === 'string' ? raw.path.trim() : '';
+    // 调音台「重新分离并翻唱」不重新选文件时，直接复用会话里保存的原声副本。
+    const sourceSessionId = typeof raw.sessionId === 'string' ? raw.sessionId.trim() : '';
     let data: Buffer;
     let name = fileName;
     if (sourcePath) {
@@ -1088,6 +1115,17 @@ export class RvcWorld implements World {
       } catch (err) {
         throw new RvcError('param', `读取音频失败：${err instanceof Error ? err.message : String(err)}`);
       }
+    } else if (sourceSessionId) {
+      const dir = sessionDir(this.opts.dataDir, sourceSessionId);
+      const prev = dir ? readSession(this.opts.dataDir, sourceSessionId) : null;
+      const rel = prev?.source.file || '';
+      const full = dir && rel ? join(dir, rel) : '';
+      if (!prev || !full || !existsSync(full)) {
+        throw new RvcError('param', '这个会话没有保存原声副本；请先在「输入」里选择原声文件');
+      }
+      data = readFileSync(full);
+      name = prev.source.name || fileName || basename(full);
+      if (!extname(name)) name = `${name}.${prev.source.format || 'wav'}`;
     } else {
       if (!base64) throw new RvcError('param', '缺少音频内容');
       data = Buffer.from(base64, 'base64');
@@ -1129,7 +1167,7 @@ export class RvcWorld implements World {
     const tmpDir = join(this.opts.dataDir, 'tmp');
     mkdirSync(tmpDir, { recursive: true });
     const id = randomUUID();
-    const ext = extname(fileName).toLowerCase() || '.wav';
+    const ext = extname(name).toLowerCase() || '.wav';
     const withBgm = raw.withBgm !== false;
     // 清唱也支持 mp3：worker 的 cover 会按同一个格式写盘。
     const outFormat: 'wav' | 'mp3' = job.format;
@@ -1300,7 +1338,11 @@ export class RvcWorld implements World {
             ...(done.splitLead ? { backGain: done.backGain ?? backGain } : {}),
             ...(done.dereverb ? { dereverbStrength: done.dereverbStrength ?? dereverbStrength } : {}),
           },
-          outputs: [{ format: outFormat, path: rel, at: now, kind: actualWithBgm ? 'cover' : 'clean' }],
+          outputs: [{
+            format: outFormat, path: rel, at: now, kind: actualWithBgm ? 'cover' : 'clean',
+            pitch: Math.round(sessionPitch),
+          }],
+          workingOutput: rel,
         };
         writeSession(this.opts.dataDir, session.id, record);
         sessionWritten = true;
@@ -1577,6 +1619,8 @@ export class RvcWorld implements World {
       fadeInSec: clampNumber(raw.fadeInSec, 0, 30, result.session.mix.fadeInSec),
       fadeOutSec: clampNumber(raw.fadeOutSec, 0, 30, result.session.mix.fadeOutSec),
       withBgm, clipMode,
+      // 重跑后的实际变调以这份会话默认值为准，成品记录跟着更新（不能停在上一条记录的旧值）。
+      pitch: Math.round(Number(result.session.converted.defaults.pitch) || 0),
       ...mixOverride,
     }, true);
     this.lastCover = {
@@ -1623,7 +1667,10 @@ export class RvcWorld implements World {
 
     const clipMode = resolveClipMode(raw.clipMode, session.mix.clipMode ?? this.clipMode());
     const { audio, done, path } = await this.mixSession(id, session, {
-      format, vocalGainDb, instGainDb, fadeInSec, fadeOutSec, withBgm, clipMode, ...mixOverride,
+      format, vocalGainDb, instGainDb, fadeInSec, fadeOutSec, withBgm, clipMode,
+      // 重新混音只重混不变声：当前 conv.wav 的变调以会话默认值为准，成品记录跟着更新。
+      pitch: Math.round(Number(session.converted.defaults.pitch) || 0),
+      ...mixOverride,
     }, true);
     this.lastMix = {
       at: Date.now(), ms: done.ms, bytes: audio.length, savedPath: path,
@@ -1648,6 +1695,8 @@ export class RvcWorld implements World {
       clipMode: RvcClipMode;
       /** 本次重新混音请求里带的覆盖值；没带就沿用会话里冻结的值。 */
       backGain?: number; dereverbStrength?: number;
+      /** 本成品对应的变调（半音）；没带就按会话当前 defaults.pitch 记录。 */
+      pitch?: number;
     },
     record: boolean,
   ): Promise<{ audio: Buffer; done: ConvertDone; path: string }> {
@@ -1666,33 +1715,86 @@ export class RvcWorld implements World {
       throw new RvcError('param', '会话缺少伴奏文件，请重新翻唱一次');
     }
     const format = opts.format;
+    const working = workingOutputPath(session);
+    const workingEntry = working ? session.outputs.find((item) => item.path === working) : undefined;
+    const oldFormat = workingEntry?.format ?? format;
+    // 这一条成品对应的变调：显式传了用传入的，否则沿用当前成品记录，再落到会话默认变调。
+    const mixPitch = Math.round(
+      Number.isFinite(Number(opts.pitch))
+        ? Number(opts.pitch)
+        : (workingEntry && typeof workingEntry.pitch === 'number' && Number.isFinite(workingEntry.pitch)
+          ? workingEntry.pitch
+          : Number(session.converted.defaults.pitch) || 0),
+    );
     let output: string;
     let rel: string | null = null;
+    let renderPath: string;
     if (record) {
-      // 编号取已有最大值 +1：成品全部保留后，仍不会覆盖同名文件。
-      const prefix = opts.withBgm ? 'mix' : 'clean';
-      const next = session.outputs.reduce((max, item) => {
-        const match = new RegExp(`^out/${prefix}-(\\d+)\\.`).exec(item.path);
-        return match ? Math.max(max, Number(match[1])) : max;
-      }, 0) + 1;
-      rel = `out/${prefix}-${next}.${format}`;
-      output = join(dir, rel);
+      if (workingEntry) {
+        // 覆盖当前成品：编号与文件名主干不变（换格式只换扩展名），先渲到临时文件再替换。
+        rel = `${outputBase(workingEntry.path)}.${format}`;
+        output = join(dir, rel);
+        renderPath = join(dir, 'out', `.render-${Date.now().toString(36)}.${format}`);
+      } else {
+        // 没有当前成品（新会话或成品都被删了）：按已有最大编号 +1 新建一条（mix / clean 共用一套编号避免 #N 重复）。
+        const prefix = opts.withBgm ? 'mix' : 'clean';
+        const next = session.outputs.reduce((max, item) => {
+          const match = /^out\/(?:mix|clean)-(\d+)\./.exec(item.path);
+          return match ? Math.max(max, Number(match[1])) : max;
+        }, 0) + 1;
+        rel = `out/${prefix}-${next}.${format}`;
+        output = join(dir, rel);
+        renderPath = output;
+      }
     } else {
       output = join(dir, 'out', opts.withBgm ? `preview.${format}` : `preview-clean.${format}`);
+      renderPath = output;
     }
     this.cancelIdle();
     // 请求里带了和声比例就用请求值；否则沿用会话里首次翻唱冻结的值。
     const backGain = opts.backGain ?? session.mix.backGain ?? 0.4;
+    // 整首变调时伴奏也要跟着移调（与试听「乐器音 / 合成人声」同一套口径，抵消 autoKey 已烤进分轨的移调）；
+    // 复用调音台的伴奏移调缓存，存在就直接读。
+    let mixInst = inst;
+    let mixBack = back;
+    let mixBackGain = backGain;
+    /** 这次混音实际用的伴奏移调（记进成品条目，用来判断「伴奏移调」是否还没重混）。 */
+    let appliedAccShift = 0;
+    if (opts.withBgm) {
+      // 伴奏整首跟调：以会话 conv.wav 的整体变调为准（不取单段/单条记录的变调，避免选段改调把整首伴奏带偏）；
+      // 会话里带了手动伴奏移调（mix.accShift）就用它，否则按 backingShift 自动匹配。
+      const overallPitch = Math.round(Number(session.converted.defaults.pitch) || 0);
+      const manualAcc = typeof session.mix.accShift === 'number' && Number.isFinite(session.mix.accShift)
+        ? Math.max(-12, Math.min(12, Math.round(session.mix.accShift)))
+        : null;
+      const accShift = manualAcc !== null ? manualAcc : backingShift(overallPitch) - (session.autoKey?.backingShift ?? 0);
+      appliedAccShift = accShift;
+      if (accShift !== 0) {
+        const gainTag = Math.round(Math.min(1, Math.max(0, backGain)) * 100);
+        const accOutput = join(dir, 'out', `mixer-accomp-${accShift >= 0 ? `p${accShift}` : `m${-accShift}`}-g${gainTag}.wav`);
+        if (!existsSync(accOutput)) {
+          mkdirSync(join(dir, 'out'), { recursive: true });
+          try {
+            await engine.mixerAccomp({ inst, back, backGain, shift: accShift, output: accOutput });
+          } catch (err) {
+            throw new RvcError('infer', `伴奏移调失败：${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        mixInst = accOutput;
+        mixBack = '';
+        mixBackGain = 0;
+      }
+    }
     const done = opts.withBgm ? await engine.remix({
-      vocals, inst, output, format,
+      vocals, inst: mixInst, output: renderPath, format,
       vocalGain: opts.vocalGainDb, instGain: opts.instGainDb,
       fadeIn: opts.fadeInSec, fadeOut: opts.fadeOutSec,
       rmsRatio: session.mix.rmsRatio,
       clipMode: opts.clipMode,
       mutedRanges: mutedRanges(session.segments),
-      back, backGain,
+      back: mixBack, backGain: mixBackGain,
     }) : await engine.vocalOnly({
-      vocals, output, format,
+      vocals, output: renderPath, format,
       vocalGain: opts.vocalGainDb,
       fadeIn: opts.fadeInSec, fadeOut: opts.fadeOutSec,
       rmsRatio: session.mix.rmsRatio,
@@ -1700,8 +1802,49 @@ export class RvcWorld implements World {
       mutedRanges: mutedRanges(session.segments),
       back, backGain,
     });
+    if (record && rel && renderPath !== output) {
+      // 覆盖前把旧当前成品留作上一版（.prev.<旧格式>），上一版的曲线快照也一起备份；只留一代。
+      const base = outputBase(workingEntry!.path);
+      const oldFull = join(dir, workingEntry!.path);
+      try {
+        if (existsSync(oldFull)) {
+          for (const ext of ['wav', 'mp3']) {
+            if (ext !== oldFormat) rmSync(join(dir, `${base}.prev.${ext}`), { force: true });
+          }
+          copyFileSync(oldFull, join(dir, `${base}.prev.${oldFormat}`));
+        }
+      } catch { /* 备份失败不拦覆盖 */ }
+      try {
+        const oldOps = join(dir, `${base}.ops.json`);
+        const prevOps = join(dir, `${base}.prev.ops.json`);
+        if (existsSync(oldOps)) copyFileSync(oldOps, prevOps);
+        else rmSync(prevOps, { force: true });
+      } catch { /* 曲线备份失败不影响成品 */ }
+      replaceFileSync(renderPath, output);
+      if (workingEntry!.path !== rel) {
+        // 换格式导致扩展名变了：旧文件已经备份成 .prev，主文件删掉避免同一成品占两份。
+        try { rmSync(oldFull, { force: true }); } catch { /* 被占用时留着，不影响新成品 */ }
+      }
+    }
     const audio = readFileSync(output);
     if (record && rel) {
+      const at = new Date().toISOString();
+      const pitch = Math.round(
+        Number.isFinite(Number(opts.pitch))
+          ? Number(opts.pitch)
+          : (workingEntry && typeof workingEntry.pitch === 'number' && Number.isFinite(workingEntry.pitch)
+            ? workingEntry.pitch
+            : Number(session.converted.defaults.pitch) || 0),
+      );
+      // 记下这条成品生成时用的音高编辑补丁快照（out/mix-7.ops.json）；没编辑也写空列表，
+      // 用来区分「原调曲线」与没有快照的旧版本成品。
+      try {
+        const opsFile = join(dir, 'out', 'f0-ops.json');
+        const opsText = existsSync(opsFile)
+          ? serializeOpsFile(parseOpsFile(readFileSync(opsFile, 'utf8')))
+          : serializeOpsFile([]);
+        writeFileSync(join(dir, `${outputBase(rel)}.ops.json`), opsText, 'utf8');
+      } catch { /* 快照写失败不影响成品生成 */ }
       session.mix = {
         ...session.mix,
         vocalGainDb: opts.vocalGainDb, instGainDb: opts.instGainDb,
@@ -1710,13 +1853,19 @@ export class RvcWorld implements World {
         ...(opts.backGain !== undefined && session.stems.back ? { backGain: opts.backGain } : {}),
         ...(opts.dereverbStrength !== undefined ? { dereverbStrength: opts.dereverbStrength } : {}),
       };
-      session.updatedAt = new Date().toISOString();
-      session.outputs.push({
-        format, path: rel, at: session.updatedAt,
-        kind: opts.withBgm ? 'cover' : 'clean',
-      });
-      // 成品全部保留：面板「结果编辑」要能对任意一条重混/对比，不再只留最近 3 条。
-      // 磁盘占用跟着会话目录，删会话时一并清掉。
+      session.updatedAt = at;
+      if (workingEntry) {
+        // 覆盖当前成品：原地更新这条记录，编号不变、不新增条目。
+        workingEntry.format = format;
+        workingEntry.path = rel;
+        workingEntry.at = at;
+        workingEntry.kind = opts.withBgm ? 'cover' : 'clean';
+        workingEntry.pitch = pitch;
+        workingEntry.accShift = appliedAccShift;
+      } else {
+        session.outputs.push({ format, path: rel, at, kind: opts.withBgm ? 'cover' : 'clean', pitch, accShift: appliedAccShift });
+      }
+      session.workingOutput = rel;
       writeSession(this.opts.dataDir, id, session);
     }
     this.activeSession = id;
@@ -1776,6 +1925,8 @@ export class RvcWorld implements World {
       fadeOutSec: result.session.mix.fadeOutSec,
       withBgm,
       clipMode: resolveClipMode(raw.clipMode, result.session.mix.clipMode ?? this.clipMode()),
+      // 成品的整体变调记录的是 conv.wav 的变调（单段重跑改调只作用在该段，不代表整首调性）。
+      pitch: Math.round(Number(result.session.converted.defaults.pitch) || 0),
     }, true);
     this.lastRange = {
       at: Date.now(), ms: result.done.ms + done.ms, bytes: audio.length, savedPath: path,
@@ -1907,7 +2058,8 @@ export class RvcWorld implements World {
       throw new RvcError('param', '母带只支持 -14 / -16 / -23 LUFS 三档');
     }
     const format = raw.format === 'mp3' ? 'mp3' : 'wav';
-    const source = session.outputs[session.outputs.length - 1];
+    const working = workingOutputPath(session);
+    const source = session.outputs.find((item) => item.path === working) ?? session.outputs[session.outputs.length - 1];
     if (!source) throw new RvcError('param', '这个会话还没有成品，先混一次再母带');
     const input = join(dir, source.path);
     if (!existsSync(input)) throw new RvcError('param', '最近一次成品文件不在了，请重新混音');
@@ -1934,7 +2086,17 @@ export class RvcWorld implements World {
     }
     const audio = readFileSync(output);
     const now = new Date().toISOString();
-    session.masters = [...(session.masters ?? []), { format, path: rel, at: now, ...done.loudness }];
+    // 母带沿用源成品的曲线快照，点选母带时曲线与它来自的那条成品一致。
+    try {
+      const srcOps = join(dir, source.path.replace(/\.[a-z0-9]+$/i, '') + '.ops.json');
+      if (existsSync(srcOps)) {
+        writeFileSync(join(dir, rel.replace(/\.[a-z0-9]+$/i, '') + '.ops.json'), readFileSync(srcOps, 'utf8'), 'utf8');
+      }
+    } catch { /* 快照复制失败不影响母带 */ }
+    session.masters = [...(session.masters ?? []), {
+      format, path: rel, at: now, ...done.loudness,
+      ...(typeof source.pitch === 'number' ? { pitch: source.pitch } : {}),
+    }];
     // 母带也全部保留，供结果编辑里逐条对比。
     session.updatedAt = now;
     writeSession(this.opts.dataDir, id, session);
@@ -2018,8 +2180,26 @@ export class RvcWorld implements World {
     const session = dir ? readSession(this.opts.dataDir, id) : null;
     if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
     const target = join(dir, 'out', 'f0-edit.csv');
+    const opsTarget = join(dir, 'out', 'f0-ops.json');
+    // 自动保存时（snapshot: true）同步写进「当前成品」的曲线快照 .ops.json：
+    // 每个成品的曲线互相独立，切走再切回来时未重跑的编辑也还在。
+    const snapTarget = (() => {
+      if (raw.snapshot !== true) return '';
+      const working = workingOutputPath(session);
+      return working ? join(dir, working.replace(/\.[a-z0-9]+$/i, '') + '.ops.json') : '';
+    })();
+    const writeSnap = (payload: string): void => {
+      if (!snapTarget) return;
+      mkdirSync(join(dir, 'out'), { recursive: true });
+      const snapTmp = `${snapTarget}.tmp`;
+      writeFileSync(snapTmp, payload, 'utf8');
+      replaceFileSync(snapTmp, snapTarget);
+    };
     if (raw.clear === true) {
       rmSync(target, { force: true });
+      rmSync(opsTarget, { force: true });
+      // 清空编辑时当前成品快照也写成空列表，避免之后切回来又带回旧曲线。
+      writeSnap(serializeOpsFile([]));
       this.log?.info('RVC 音高编辑已还原', { id });
       return { savedPath: '', frames: 0, cleared: true };
     }
@@ -2027,6 +2207,23 @@ export class RvcWorld implements World {
     if (!list.length) throw new RvcError('param', '没有可保存的 f0 曲线');
     if (list.length > 100 * 60 * 60) throw new RvcError('param', 'f0 曲线太长');
     mkdirSync(join(dir, 'out'), { recursive: true });
+    // 调音台的 ops 记录（补丁列表）；空列表视作没有补丁，删掉旧记录，避免下次打开把编辑曲线当基准。
+    let opsCount: number | undefined;
+    if (Array.isArray(raw.ops)) {
+      const ops = normalizeOps(raw.ops);
+      opsCount = ops.length;
+      if (ops.length) {
+        const payload = serializeOpsFile(ops);
+        if (payload.length > 8 * 1024 * 1024) throw new RvcError('param', 'ops 记录太长');
+        const opsTmp = `${opsTarget}.tmp`;
+        writeFileSync(opsTmp, payload, 'utf8');
+        replaceFileSync(opsTmp, opsTarget);
+        writeSnap(payload);
+      } else {
+        rmSync(opsTarget, { force: true });
+        writeSnap(serializeOpsFile([]));
+      }
+    }
     const tmp = `${target}.tmp.csv`;
     const lines = ['time,f0'];
     for (let index = 0; index < list.length; index += 1) {
@@ -2034,9 +2231,9 @@ export class RvcWorld implements World {
       lines.push(`${(index / 100).toFixed(3)},${(Number.isFinite(value) && value > 0 ? value : 0).toFixed(3)}`);
     }
     writeFileSync(tmp, `${lines.join('\n')}\n`, 'utf8');
-    renameSync(tmp, target);
-    this.log?.info('RVC 音高编辑已保存', { id, frames: list.length });
-    return { savedPath: target, frames: list.length };
+    replaceFileSync(tmp, target);
+    this.log?.info('RVC 音高编辑已保存', { id, frames: list.length, ops: opsCount });
+    return { savedPath: target, frames: list.length, ...(opsCount === undefined ? {} : { ops: opsCount }) };
   }
 
   /**
@@ -2070,6 +2267,477 @@ export class RvcWorld implements World {
     return { ...analysis, ...(measurableRatio === undefined ? {} : { measurableRatio }), cached, savedPath: csv };
   }
 
+  /** 歌词（LRC）：会话目录或 out 下有就解析，没有或坏了返回空数组，不影响调音。 */
+  private sessionLyrics(dir: string): Array<{ t: number; text: string }> {
+    for (const rel of ['lyrics.lrc', join('out', 'lyrics.lrc')]) {
+      try {
+        const path = join(dir, rel);
+        if (!existsSync(path)) continue;
+        const lines = parseLrc(readFileSync(path, 'utf8'));
+        if (lines.length) return lines;
+      } catch {
+        // 歌词文件坏了只是不显示歌词。
+      }
+    }
+    return [];
+  }
+
+  /** 成品生成时记录的音高编辑补丁快照；旧版本成品没有快照返回 null。 */
+  private outputOpsFromPanel(args: unknown[]): Record<string, unknown> {
+    const id = typeof args[0] === 'string' ? args[0] : '';
+    const rel = typeof args[1] === 'string' ? args[1] : '';
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    const known = new Set<string>([
+      ...(session.outputs ?? []).map((item) => item.path),
+      ...(session.masters ?? []).map((item) => item.path),
+    ]);
+    if (!rel || !known.has(rel)) throw new RvcError('param', '成品路径无效');
+    const snapshot = join(dir, rel.replace(/\.[a-z0-9]+$/i, '') + '.ops.json');
+    if (!existsSync(snapshot)) return { ops: null };
+    try {
+      return { ops: parseOpsFile(readFileSync(snapshot, 'utf8')) };
+    } catch {
+      return { ops: null };
+    }
+  }
+
+  /** 调音台数据：会话、时长、原始 / 目标 f0、ops、六层分轨可用性、不哑音域与歌词。 */
+  private async mixerDataFromPanel(id: string): Promise<Record<string, unknown>> {
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+
+    const stem = join(dir, session.stems.vocals);
+    const csv = join(dir, 'out', 'f0.csv');
+    let fresh = false;
+    try {
+      fresh = existsSync(csv) && !(existsSync(stem) && statSync(stem).mtimeMs > statSync(csv).mtimeMs);
+    } catch {
+      fresh = false;
+    }
+    // 没有或过期的原始曲线才让引擎补算；引擎不可用不拦整页，调音台先画空曲线并带回原因。
+    let f0Note = '';
+    if (!fresh) {
+      try {
+        await this.ensureF0Csv(dir, session);
+      } catch (err) {
+        f0Note = err instanceof Error ? err.message : String(err);
+      }
+    }
+    let raw: number[] = [];
+    try {
+      if (existsSync(csv)) raw = parseF0Csv(readFileSync(csv, 'utf8')).map((frame) => frame.f0);
+    } catch {
+      raw = [];
+    }
+    const edited = this.editF0Curve(id, dir);
+    const hasEdit = Boolean(edited && edited.length);
+    // ops 文件存在且有补丁时，基准曲线回到 raw（前端用 compose(raw, plan, ops) 重算目标，
+    // 避免把已经合成的 f0-edit.csv 再叠一次 ops）；没有 ops 的旧会话仍把编辑曲线当基准。
+    let ops: EditOp[] = [];
+    try {
+      const opsPath = join(dir, 'out', 'f0-ops.json');
+      if (existsSync(opsPath)) ops = parseOpsFile(readFileSync(opsPath, 'utf8'));
+    } catch {
+      ops = [];
+    }
+    const basePlan = ops.length ? raw : (hasEdit ? edited! : raw);
+    const editedNow = ops.length > 0 || hasEdit;
+    const frames = Math.max(raw.length, basePlan.length);
+    const pad = (values: number[]) => (values.length === frames
+      ? values
+      : Array.from({ length: frames }, (_, index) => values[index] ?? 0));
+    const rawOut = pad(raw);
+    const planOut = pad(basePlan);
+    const durationSec = Math.max(Number(session.source.durationSec) || 0, frames / 100);
+
+    const existsIn = (rel: string) => Boolean(rel) && existsSync(join(dir, rel));
+    const layers = MIXER_LAYERS.map((layer) => {
+      const resolved = resolveMixerLayer(session.stems, layer, existsIn);
+      return { id: layer, available: Boolean(resolved), path: resolved?.rel ?? '' };
+    });
+
+    const voice = session.engine.voice || this.opts.cfg.voice || '';
+    const tableView = voice
+      ? readHoarseTable(this.opts.dataDir, voice, this.voicesDir)
+      : { table: [...HOARSE_DEFAULT], source: 'default' as const };
+    const range = singableRange(tableView.table);
+    // 音域带是音色实际唱出来的 MIDI（结果音高）；会话 f0 是原调，按已应用的变调换算回去。
+    const shift = Math.round(Number(session.converted.defaults.pitch) || 0);
+
+    return {
+      session: {
+        id: session.id,
+        voice,
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt,
+        durationSec,
+        autoKey: session.autoKey ?? null,
+        mix: session.mix,
+        engine: session.engine,
+        source: {
+          name: session.source.name ?? '',
+          file: session.source.file ?? '',
+          format: session.source.format ?? '',
+        },
+        defaults: session.converted.defaults,
+        workingOutput: workingOutputPath(session),
+      },
+      frameRate: 100,
+      durationSec,
+      f0: { raw: rawOut, plan: planOut },
+      edited: editedNow,
+      ops,
+      layers,
+      singable: {
+        lowMidi: range.lowMidi - shift,
+        highMidi: range.highMidi - shift,
+        baseLowMidi: range.lowMidi,
+        baseHighMidi: range.highMidi,
+        shift,
+        source: tableView.source,
+      },
+      lyrics: this.sessionLyrics(dir),
+      outputs: session.outputs,
+      masters: session.masters ?? [],
+      f0Note,
+    };
+  }
+
+  /** 记住一份频谱矩阵；超过上限丢掉最早的一层。 */
+  private rememberMixerSpec(key: string, spec: Omit<MixerSpecDone, 'ms'>): void {
+    this.mixerSpecCache.set(key, spec);
+    while (this.mixerSpecCache.size > MIXER_SPEC_CACHE_MAX) {
+      const oldest = this.mixerSpecCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.mixerSpecCache.delete(oldest);
+    }
+  }
+
+  /**
+   * 调音台频谱：`layer` 是六层之一（orig / inst / vocals / lead / back / dry），
+   * 旧会话缺层按 src/mixer.ts 的顶替关系回退；矩阵按分轨指纹缓存在内存里。
+   */
+  private async mixerSpecFromPanel(args: unknown[]): Promise<Record<string, unknown>> {
+    const id = typeof args[0] === 'string' ? args[0] : '';
+    const requested = typeof args[1] === 'string' ? args[1] : '';
+    const layer = (MIXER_LAYERS as readonly string[]).includes(requested) ? requested as MixerLayerId : null;
+    if (!layer) throw new RvcError('param', `未知的频谱图层：${requested || '(空)'}`);
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    const resolved = resolveMixerLayer(session.stems, layer, (rel) => existsSync(join(dir, rel)));
+    if (!resolved) throw new RvcError('param', `这个会话没有「${layer}」这一轨`);
+    const full = join(dir, resolved.rel);
+    let key = '';
+    try {
+      const info = statSync(full);
+      key = `${full}|${Math.round(info.mtimeMs)}|${info.size}`;
+    } catch {
+      throw new RvcError('param', `分轨文件不存在：${resolved.rel}`);
+    }
+    const cached = this.mixerSpecCache.get(key);
+    if (cached) {
+      // 命中后挪到队尾，保持 LRU 顺序。
+      this.mixerSpecCache.delete(key);
+      this.mixerSpecCache.set(key, cached);
+      return { layer, from: resolved.from, cached: true, ms: 0, ...cached };
+    }
+    const engine = this.engine;
+    if (!engine) throw new RvcError('unavailable', 'RVC 引擎未启动');
+    if (!engine.ready()) {
+      await this.ensureReady();
+      if (!engine.ready()) throw new RvcError('unavailable', engine.state().detail ?? 'RVC 引擎未就绪');
+    }
+    let done: MixerSpecDone;
+    try {
+      done = await engine.mixerSpec({ path: full });
+    } catch (err) {
+      if (err instanceof RvcError) throw err;
+      throw new RvcError('infer', err instanceof Error ? err.message : String(err));
+    }
+    const spec = {
+      bins: done.bins,
+      midiLow: done.midiLow,
+      binsPerSemitone: done.binsPerSemitone,
+      frames: done.frames,
+      frameRate: done.frameRate,
+      durationSec: done.durationSec,
+      format: done.format,
+      data: done.data,
+    };
+    this.rememberMixerSpec(key, spec);
+    this.log?.info('RVC 调音台频谱完成', { id, layer, from: resolved.from, frames: done.frames, ms: done.ms });
+    return { layer, from: resolved.from, cached: false, ms: done.ms, ...spec };
+  }
+
+  /**
+   * 调音台伴奏：把会话的伴奏（叠加和声×backGain）按 shift 个半音移调并缓存成
+   * `<会话>/out/mixer-accomp-p<shift>.wav` / `m<shift>.wav`；同一移调重复请求直接回同一份文件。
+   */
+  private async mixerAccompFromPanel(args: unknown[]): Promise<Record<string, unknown>> {
+    const id = typeof args[0] === 'string' ? args[0] : '';
+    const raw = (args[1] && typeof args[1] === 'object' ? args[1] : {}) as Record<string, unknown>;
+    const requested = args[1] !== null && typeof args[1] === 'object' ? Number(raw.shift) : Number(args[1]);
+    const shift = Number.isFinite(requested) ? Math.min(12, Math.max(-12, Math.round(requested))) : 0;
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    const instRel = session.stems.inst ?? '';
+    const inst = instRel ? join(dir, instRel) : '';
+    if (!inst || !existsSync(inst)) throw new RvcError('param', '这个会话缺少伴奏分轨，无法移调伴奏');
+    const backRel = session.stems.back ?? '';
+    const back = backRel && existsSync(join(dir, backRel)) ? join(dir, backRel) : '';
+    const backGain = session.mix.backGain ?? 0.4;
+    const gainTag = Math.round(Math.min(1, Math.max(0, backGain)) * 100);
+    const output = join(dir, 'out', `mixer-accomp-${shift >= 0 ? `p${shift}` : `m${-shift}`}-g${gainTag}.wav`);
+    const cached = existsSync(output);
+    if (!cached) {
+      const engine = this.engine;
+      if (!engine) throw new RvcError('unavailable', 'RVC 引擎未启动');
+      if (!engine.ready()) {
+        await this.ensureReady();
+        if (!engine.ready()) throw new RvcError('unavailable', engine.state().detail ?? 'RVC 引擎未就绪');
+      }
+      mkdirSync(join(dir, 'out'), { recursive: true });
+      try {
+        await engine.mixerAccomp({
+          inst,
+          back,
+          backGain,
+          shift,
+          output,
+        });
+      } catch (err) {
+        if (err instanceof RvcError) throw err;
+        throw new RvcError('infer', err instanceof Error ? err.message : String(err));
+      }
+    }
+    const data = readFileSync(output);
+    this.log?.info('RVC 调音台伴奏移调', { id, shift, cached });
+    return {
+      shift,
+      cached,
+      $file: {
+        mime: 'audio/wav',
+        path: output,
+        bytes: data.length,
+        sha256: createHash('sha256').update(data).digest('hex'),
+      },
+    };
+  }
+
+  /**
+   * 调音台手动伴奏移调：把 `accShift`（半音，-12..12）写进会话 `mix.accShift`，
+   * 试听（合成人声 / 乐器音）与后续重跑 / 重新混音都按它移伴奏；传 null 表示恢复自动匹配（删掉该字段）。
+   */
+  private mixerAccShiftFromPanel(args: unknown[]): Record<string, unknown> {
+    const id = typeof args[0] === 'string' ? args[0] : '';
+    const raw = (args[1] && typeof args[1] === 'object' ? args[1] : {}) as Record<string, unknown>;
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    const value = raw.accShift;
+    if (value === null || value === undefined || value === 'auto') {
+      delete session.mix.accShift;
+    } else {
+      const n = Number(value);
+      if (!Number.isFinite(n)) throw new RvcError('param', '伴奏移调必须是数字');
+      session.mix.accShift = Math.max(-12, Math.min(12, Math.round(n)));
+    }
+    session.updatedAt = new Date().toISOString();
+    writeSession(this.opts.dataDir, id, session);
+    return { ok: true, accShift: session.mix.accShift ?? null };
+  }
+
+  /** 调音台「听分轨」：把某一层（按顶替链解析后的实际文件）以 `$file` 交给浏览器解码试听。 */
+  private mixerStemFromPanel(args: unknown[]): Record<string, unknown> {
+    const id = typeof args[0] === 'string' ? args[0] : '';
+    const requested = typeof args[1] === 'string' ? args[1] : '';
+    const layer = (MIXER_LAYERS as readonly string[]).includes(requested) ? requested as MixerLayerId : null;
+    if (!layer) throw new RvcError('param', `未知的分轨：${requested || '(空)'}`);
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    const resolved = resolveMixerLayer(session.stems, layer, (rel) => existsSync(join(dir, rel)));
+    if (!resolved) throw new RvcError('param', `这个会话没有「${layer}」这一轨`);
+    const full = join(dir, resolved.rel);
+    const data = readFileSync(full);
+    return {
+      layer,
+      from: resolved.from,
+      $file: {
+        mime: 'audio/wav',
+        path: full,
+        bytes: data.length,
+        sha256: createHash('sha256').update(data).digest('hex'),
+      },
+    };
+  }
+
+  /**
+   * 调音台「合成人声」试听：按当前目标 f0 曲线局部渲染一段合成人声（vocOnly，不混伴奏），
+   * 写 `tmp/` 临时 WAV，不改会话、不进成品清单；返回 `$file` 交给浏览器解码播放，
+   * 伴奏由浏览器播放层单独叠加并实时调音量。
+   */
+  private async mixerPhraseFromPanel(args: unknown[]): Promise<Record<string, unknown>> {
+    const id = typeof args[0] === 'string' ? args[0] : '';
+    const raw = (args[1] && typeof args[1] === 'object' ? args[1] : {}) as Record<string, unknown>;
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    const stem = join(dir, session.stems.vocals);
+    if (!existsSync(stem)) throw new RvcError('param', '这个会话缺少干声分轨，无法渲染试听');
+    const duration = Number(session.source.durationSec) || 0;
+    const rawStart = Number(raw.start);
+    const rawEnd = Number(raw.end);
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) throw new RvcError('param', '试听区间无效');
+    const start = Math.max(0, Math.min(rawStart, duration));
+    let end = Math.max(start, Math.min(rawEnd, duration));
+    if (end - start < 0.1) throw new RvcError('param', '试听区间至少 0.1 秒');
+    if (end - start > 20) end = start + 20;
+    const key = raw.key === undefined
+      ? Math.round(Number(session.converted.defaults.pitch) || 0)
+      : Math.round(Number(raw.key) || 0);
+    const engine = this.engine;
+    if (!engine) throw new RvcError('unavailable', 'RVC 引擎未启动');
+    if (!engine.ready()) {
+      await this.ensureReady();
+      if (!engine.ready()) throw new RvcError('unavailable', engine.state().detail ?? 'RVC 引擎未就绪');
+    }
+    // f0 曲线优先用前端传来的目标曲线（含未落盘改动）；没有时退回编辑曲线 / 原始检测。
+    let curve: number[] = [];
+    if (Array.isArray(raw.f0Curve) && raw.f0Curve.length) {
+      curve = raw.f0Curve.slice(0, 100 * 60 * 60).map((value) => {
+        const hz = Number(value);
+        return Number.isFinite(hz) && hz > 0 ? hz : 0;
+      });
+    } else {
+      const edited = this.editF0Curve(id, dir);
+      if (edited && edited.length) curve = edited;
+      else {
+        try {
+          const csv = join(dir, 'out', 'f0.csv');
+          if (existsSync(csv)) curve = parseF0Csv(readFileSync(csv, 'utf8')).map((frame) => frame.f0);
+        } catch {
+          curve = [];
+        }
+      }
+    }
+    const inst = join(dir, session.stems.inst);
+    const back = session.stems.back ? join(dir, session.stems.back) : '';
+    const manualAcc = typeof session.mix.accShift === 'number' && Number.isFinite(session.mix.accShift)
+      ? Math.max(-12, Math.min(12, Math.round(session.mix.accShift)))
+      : null;
+    const accShift = manualAcc !== null ? manualAcc : backingShift(key) - (session.autoKey?.backingShift ?? 0);
+    const tmpDir = join(this.opts.dataDir, 'tmp');
+    mkdirSync(tmpDir, { recursive: true });
+    const output = join(tmpDir, `mixer-phrase-${randomUUID()}.wav`);
+    const defaults = session.converted.defaults;
+    const requestedVoice = typeof raw.voice === 'string' ? raw.voice.trim() : '';
+    try {
+      await engine.mixerPhrase({
+        stem,
+        inst: existsSync(inst) ? inst : '',
+        back: back && existsSync(back) ? back : '',
+        backGain: session.mix.backGain ?? 0.4,
+        // 试听可以先用调音台里当前选中的音色（未重新翻唱前也能听效果）
+        voice: requestedVoice || session.engine.voice || this.opts.cfg.voice || '',
+        startSec: start,
+        endSec: end,
+        f0Curve: curve,
+        pitch: key,
+        indexRate: defaults.indexRate,
+        protect: defaults.protect,
+        accShift,
+        // 只渲染合成人声；伴奏由调音台浏览器播放层单独叠加，便于播放中实时调伴奏音量。
+        vocOnly: true,
+        output,
+        ...this.requestToggles(),
+      });
+    } catch (err) {
+      rmSync(output, { force: true });
+      if (err instanceof RvcError) throw err;
+      throw new RvcError('infer', err instanceof Error ? err.message : String(err));
+    }
+    if (this.lastMixerPhraseFile && this.lastMixerPhraseFile !== output) {
+      rmSync(this.lastMixerPhraseFile, { force: true });
+    }
+    this.lastMixerPhraseFile = output;
+    const bytes = readFileSync(output);
+    this.log?.info('RVC 调音台试听渲染', {
+      id, start: Number(start.toFixed(2)), end: Number(end.toFixed(2)), key, accShift, bytes: bytes.length,
+    });
+    return {
+      start: Number(start.toFixed(3)),
+      end: Number(end.toFixed(3)),
+      key,
+      accShift,
+      $file: {
+        mime: 'audio/wav',
+        path: output,
+        bytes: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      },
+    };
+  }
+
+  /** 调音台左侧栏：只读列出会话摘要（最近翻唱），不改 activeSession。 */
+  private mixerSessionsFromPanel(): Record<string, unknown> {
+    return { sessions: listSessions(this.opts.dataDir) };
+  }
+
+  /**
+   * 调音台保活：只在引擎已经就绪且未被手动停止时续约，不主动拉起引擎。
+   * 调音台页面每 45 秒续一次（租约 90 秒）；关闭时传 false 立即恢复 idleMinutes 回收。
+   */
+  private mixerKeepAliveFromPanel(args: unknown[]): Record<string, unknown> {
+    const active = args[1] !== false;
+    if (!active) {
+      this.mixerLeaseUntil = 0;
+      this.armIdle();
+      return { ok: true, holding: false };
+    }
+    const engine = this.engine;
+    if (!engine?.ready() || this.engineHeld || this.stopped) {
+      return { ok: true, holding: false };
+    }
+    this.mixerLeaseUntil = Date.now() + 90_000;
+    this.armIdle();
+    return { ok: true, holding: true, until: this.mixerLeaseUntil };
+  }
+
+  /**
+   * 调音台「不哑音域」：按指定音色（缺省用会话音色）的沙哑度表算连续不哑音域，
+   * 并按会话已应用的变调换算到原调 f0 坐标；调音台切换权重时用它刷新蓝色音域带。
+   */
+  private mixerRangeFromPanel(args: unknown[]): Record<string, unknown> {
+    const id = typeof args[0] === 'string' ? args[0] : '';
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    const requested = typeof args[1] === 'string' ? args[1].trim() : '';
+    const voice = requested || session.engine.voice || this.opts.cfg.voice || '';
+    const view = voice
+      ? readHoarseTable(this.opts.dataDir, voice, this.voicesDir)
+      : { table: [...HOARSE_DEFAULT], source: 'default' as const };
+    const range = singableRange(view.table);
+    const shift = Math.round(Number(session.converted.defaults.pitch) || 0);
+    return {
+      voice,
+      singable: {
+        lowMidi: range.lowMidi - shift,
+        highMidi: range.highMidi - shift,
+        baseLowMidi: range.lowMidi,
+        baseHighMidi: range.highMidi,
+        shift,
+        source: view.source,
+      },
+    };
+  }
+
   /**
    * 面板 A/B：按 `session.outputs` / `session.masters` 下标把成品交给浏览器
    * （`$file` 由宿主校验并流式返回，不在 JSON 里塞 base64）。只允许读本会话已登记的文件。
@@ -2077,19 +2745,26 @@ export class RvcWorld implements World {
   private audioFromPanel(args: unknown[]): Record<string, unknown> {
     const id = typeof args[0] === 'string' ? args[0] : '';
     const index = Number(args[1]);
-    const kind = args[2] === 'master' ? 'master' : 'output';
+    const kind = args[2] === 'master' ? 'master' : args[2] === 'prev' ? 'prev' : 'output';
     const dir = sessionDir(this.opts.dataDir, id);
     const session = dir ? readSession(this.opts.dataDir, id) : null;
     if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
     const list = kind === 'master' ? session.masters ?? [] : session.outputs;
     const output = Number.isInteger(index) ? list[index] : undefined;
     if (!output) throw new RvcError('param', `成品序号无效：${String(args[1] ?? '')}`);
-    const full = join(dir, output.path);
+    let rel = output.path;
+    if (kind === 'prev') {
+      // 上一版（覆盖前备份）：.prev.<格式>，只留一代；格式变了按扩展名找。
+      const base = outputBase(output.path);
+      rel = ['wav', 'mp3'].map((ext) => `${base}.prev.${ext}`).find((item) => existsSync(join(dir, item))) ?? '';
+      if (!rel) throw new RvcError('param', '这一条还没有上一版可对比');
+    }
+    const full = join(dir, rel);
     if (!existsSync(full)) throw new RvcError('param', '成品文件不存在，可能已被清理');
     const data = readFileSync(full);
     return {
       $file: {
-        mime: output.format === 'mp3' ? 'audio/mpeg' : 'audio/wav',
+        mime: rel.toLowerCase().endsWith('.mp3') ? 'audio/mpeg' : 'audio/wav',
         path: full,
         bytes: data.length,
         sha256: createHash('sha256').update(data).digest('hex'),
@@ -2191,6 +2866,8 @@ export class RvcWorld implements World {
       fadeOutSec: session.mix.fadeOutSec,
       withBgm: session.mix.withBgm !== false,
       clipMode: session.mix.clipMode ?? this.clipMode(),
+      // 同选段重跑：成品变调记整首 conv.wav 的变调，段落自己的变调留在 segment.params 里。
+      pitch: Math.round(Number(session.converted.defaults.pitch) || 0),
     }, true);
     this.lastRange = {
       at: Date.now(), ms: modelMs + done.ms, bytes: audio.length, savedPath: path,
@@ -2238,6 +2915,7 @@ export class RvcWorld implements World {
       fadeOutSec: session.mix.fadeOutSec,
       withBgm: session.mix.withBgm !== false,
       clipMode: session.mix.clipMode ?? this.clipMode(),
+      pitch: Math.round(Number(session.converted.defaults.pitch) || 0),
     }, true);
     this.lastRange = {
       at: Date.now(), ms: done.ms, bytes: audio.length, savedPath: path,
@@ -2295,16 +2973,20 @@ export class RvcWorld implements World {
     };
   }
 
-  /** 成品清单：混音与母带合在一起按时间升序；`index` 是各自数组里的下标。 */
+  /** 成品清单：混音与母带合在一起按时间升序；`index` 是各自数组里的下标，`num` 取文件名里的稳定编号。 */
   private outputFiles(id: string, session: RefineSession): Array<{
     kind: 'output' | 'master';
     index: number;
+    num: number;
     format: string;
     path: string;
     at: string;
     bytes: number;
     mediaKind?: 'cover' | 'clean';
     targetLufs?: number;
+    pitch?: number;
+    working?: boolean;
+    prev?: boolean;
   }> {
     const dir = sessionDir(this.opts.dataDir, id);
     if (!dir) return [];
@@ -2312,20 +2994,127 @@ export class RvcWorld implements World {
       const full = join(dir, rel);
       try { return existsSync(full) ? statSync(full).size : 0; } catch { return 0; }
     };
+    const numOf = (rel: string, fallback: number): number => {
+      const match = /(?:^|\/)[a-z]+-(\d+)\.[a-z0-9]+$/i.exec(rel);
+      return match ? Number(match[1]) : fallback;
+    };
+    const hasPrev = (rel: string): boolean => {
+      const base = outputBase(rel);
+      return existsSync(join(dir, `${base}.prev.wav`)) || existsSync(join(dir, `${base}.prev.mp3`));
+    };
+    const working = workingOutputPath(session);
     const files = [
       ...session.outputs.map((item, index) => ({
-        kind: 'output' as const, index, format: item.format, path: item.path, at: item.at, bytes: size(item.path),
+        kind: 'output' as const, index, num: numOf(item.path, index + 1),
+        format: item.format, path: item.path, at: item.at, bytes: size(item.path),
         mediaKind: item.kind,
+        ...(item.path === working ? { working: true } : {}),
+        ...(hasPrev(item.path) ? { prev: true } : {}),
+        ...(typeof item.pitch === 'number' && Number.isFinite(item.pitch) ? { pitch: Math.round(item.pitch) } : {}),
       })),
       ...(session.masters ?? []).map((item, index) => ({
-        kind: 'master' as const, index, format: item.format, path: item.path, at: item.at,
+        kind: 'master' as const, index, num: numOf(item.path, index + 1), format: item.format, path: item.path, at: item.at,
         bytes: size(item.path), targetLufs: item.targetLufs,
         // 母带跟随会话当前的成品类型，清唱会话的母带不该标成翻唱。
         mediaKind: (session.mix.withBgm === false ? 'clean' : 'cover') as 'clean' | 'cover',
+        ...(typeof item.pitch === 'number' && Number.isFinite(item.pitch) ? { pitch: Math.round(item.pitch) } : {}),
       })),
     ];
     files.sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.path.localeCompare(b.path));
     return files;
+  }
+
+  /** 切换「当前成品」：之后重跑 / 混音 / 选段重跑覆盖这条；只接受已登记的混音成品路径。 */
+  private outputWorking(args: unknown[]): Record<string, unknown> {
+    const id = typeof args[0] === 'string' ? args[0] : '';
+    const rel = typeof args[1] === 'string' ? args[1] : '';
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    if (!session.outputs.some((item) => item.path === rel)) throw new RvcError('param', '成品不存在或已被删除');
+    session.workingOutput = rel;
+    session.updatedAt = new Date().toISOString();
+    writeSession(this.opts.dataDir, id, session);
+    return { session, files: this.outputFiles(id, session) };
+  }
+
+  /**
+   * 「另存为成品」：把当前成品复制成新编号（当前指针切到新副本），原来的成品保留成冻结快照。
+   * 后续重跑 / 重混覆盖的是新副本，不会再动到原版。
+   */
+  private outputSaveAs(args: unknown[]): Record<string, unknown> {
+    const id = typeof args[0] === 'string' ? args[0] : '';
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    const working = workingOutputPath(session);
+    const source = session.outputs.find((item) => item.path === working);
+    if (!source) throw new RvcError('param', '这个会话还没有成品，先重跑改动或重新混音一次');
+    const srcFull = join(dir, source.path);
+    if (!existsSync(srcFull)) throw new RvcError('param', '当前成品文件不在了，请重新生成一次');
+    const prefix = source.kind === 'clean' ? 'clean' : 'mix';
+    const next = session.outputs.reduce((max, item) => {
+      const match = /^out\/(?:mix|clean)-(\d+)\./.exec(item.path);
+      return match ? Math.max(max, Number(match[1])) : max;
+    }, 0) + 1;
+    const rel = `out/${prefix}-${next}.${source.format}`;
+    copyFileSync(srcFull, join(dir, rel));
+    // 曲线快照跟着复制一份，新副本选中时曲线与原版一致；.prev 不复制（新副本还没有上一版）。
+    try {
+      const srcOps = join(dir, `${outputBase(source.path)}.ops.json`);
+      if (existsSync(srcOps)) copyFileSync(srcOps, join(dir, `${outputBase(rel)}.ops.json`));
+    } catch { /* 快照复制失败不影响成品 */ }
+    const at = new Date().toISOString();
+    session.outputs.push({
+      format: source.format, path: rel, at, kind: source.kind,
+      ...(typeof source.pitch === 'number' ? { pitch: source.pitch } : {}),
+      ...(typeof source.accShift === 'number' ? { accShift: source.accShift } : {}),
+    });
+    session.workingOutput = rel;
+    session.updatedAt = at;
+    writeSession(this.opts.dataDir, id, session);
+    this.activeSession = id;
+    this.log?.info('RVC 成品另存', { id, from: source.path, to: rel });
+    return { session, files: this.outputFiles(id, session) };
+  }
+
+  /**
+   * 删除一条会话成品（混音或母带）：删音频、曲线快照、上一版备份，再从 session.json 移除。
+   * 删的是当前成品时，把当前指针切到剩下成品里最新的一条（都删完则为空，下次重跑新建）。
+   */
+  private outputDelete(args: unknown[]): Record<string, unknown> {
+    const id = typeof args[0] === 'string' ? args[0] : '';
+    const kind = args[1] === 'master' ? 'master' : 'output';
+    const rel = typeof args[2] === 'string' ? args[2] : '';
+    const dir = sessionDir(this.opts.dataDir, id);
+    const session = dir ? readSession(this.opts.dataDir, id) : null;
+    if (!dir || !session) throw new RvcError('param', `找不到会话：${id || '(空)'}`);
+    const removeFiles = (path: string): void => {
+      const base = outputBase(path);
+      for (const name of [path, `${base}.ops.json`, `${base}.prev.ops.json`, `${base}.prev.wav`, `${base}.prev.mp3`]) {
+        try { rmSync(join(dir, name), { force: true }); } catch { /* 被占用时留着，不影响记录移除 */ }
+      }
+    };
+    if (kind === 'master') {
+      const index = (session.masters ?? []).findIndex((item) => item.path === rel);
+      if (index < 0) throw new RvcError('param', '成品不存在或已被删除');
+      removeFiles(session.masters![index]!.path);
+      session.masters = (session.masters ?? []).filter((_, i) => i !== index);
+    } else {
+      const index = session.outputs.findIndex((item) => item.path === rel);
+      if (index < 0) throw new RvcError('param', '成品不存在或已被删除');
+      removeFiles(session.outputs[index]!.path);
+      session.outputs = session.outputs.filter((_, i) => i !== index);
+      const stillValid = session.outputs.some((entry) => entry.path === session.workingOutput);
+      if (!stillValid) {
+        const rest = [...session.outputs].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+        session.workingOutput = rest[0]?.path ?? '';
+      }
+    }
+    session.updatedAt = new Date().toISOString();
+    writeSession(this.opts.dataDir, id, session);
+    this.log?.info('RVC 成品已删除', { id, kind, path: rel });
+    return { session, files: this.outputFiles(id, session) };
   }
 
   /** 保存一份会话成品到翻唱库；面板把歌名/类型传进来，文件复制在后端完成。 */
@@ -3478,6 +4267,9 @@ export class RvcWorld implements World {
   /** 面板发起的变声/翻唱：后台跑，面板立刻返回，用户可以切到别的页；结果用 `takeResult` 取。 */
   private job: { kind: 'convert' | 'cover' | 'remix' | 'range' | 'master'; at: number; phase: 'working' | 'done' | 'error'; detail: string; error?: string; ms?: number } | null = null;
   private jobResult: { mime: string; base64: string; savedPath: string | null; ms: number } | null = null;
+  /** 音色沙哑度后台体检：按音色记状态，由导入 / 手动体检触发；同时只跑一个测量。 */
+  private hoarseChecks = new Map<string, { phase: 'working' | 'error'; error?: string; at: number }>();
+  private hoarseQueue: Promise<void> = Promise.resolve();
 
   private async invoke(panel: string, method: string, args: unknown[] = []): Promise<unknown> {
     if (method === 'state' || method === 'install' || method === 'cancel' || method === 'restart' || method === 'start' || method === 'stop' || method === 'takeResult' || method === 'setVolume') {
@@ -3489,6 +4281,11 @@ export class RvcWorld implements World {
       else if (method === 'stop') await this.stopEngine();
       else if (method === 'setVolume') this.applyVolume(Number(args[0]));
       else if (method === 'takeResult') {
+        // discard=true 只清掉结果（调音台完成后刷新会话，不需要再把整首 base64 传一遍）。
+        if (args[0] === true || args[0] === 'discard') {
+          this.jobResult = null;
+          return { ok: true };
+        }
         const result = this.jobResult;
         this.jobResult = null;
         return result ?? { error: '没有可取的结果' };
@@ -3532,6 +4329,19 @@ export class RvcWorld implements World {
     if (method === 'refinePitch') return this.pitchFromPanel(String(args[0] ?? ''));
     if (method === 'refineF0Edit') return this.editF0FromPanel(String(args[0] ?? ''));
     if (method === 'saveF0Edit') return this.saveF0EditFromPanel(args);
+    if (method === 'mixerData') return this.mixerDataFromPanel(String(args[0] ?? ''));
+    if (method === 'outputOps') return this.outputOpsFromPanel(args);
+    if (method === 'outputSaveAs') return this.outputSaveAs(args);
+    if (method === 'outputWorking') return this.outputWorking(args);
+    if (method === 'outputDelete') return this.outputDelete(args);
+    if (method === 'mixerSpec') return this.mixerSpecFromPanel(args);
+    if (method === 'mixerAccomp') return this.mixerAccompFromPanel(args);
+    if (method === 'mixerAccShift') return this.mixerAccShiftFromPanel(args);
+    if (method === 'mixerStem') return this.mixerStemFromPanel(args);
+    if (method === 'mixerPhrase') return this.mixerPhraseFromPanel(args);
+    if (method === 'mixerRange') return this.mixerRangeFromPanel(args);
+    if (method === 'mixerKeepAlive') return this.mixerKeepAliveFromPanel(args);
+    if (method === 'mixerSessions') return this.mixerSessionsFromPanel();
     if (method === 'refineAudio') return this.audioFromPanel(args);
     if (method === 'outputMp3') return this.outputMp3FromPanel(args);
     if (method === 'refinePreview') {
@@ -3554,17 +4364,8 @@ export class RvcWorld implements World {
     if (method === 'cleanupSessions') return this.cleanupSessions();
     if (method === 'storage') return { items: this.storage() };
     if (method === 'uninstall') return this.uninstall(String(args[0] ?? ''));
-    if (method === 'voices') {
-      return {
-        voices: listVoices(this.voicesDir).map((voice) => ({
-          ...voice,
-          // 让音色页说明这张音色用的是实测沙哑度表还是内置兜底表。
-          hoarseSource: readHoarseTable(this.opts.dataDir, voice.name, this.voicesDir).source === 'cache'
-            ? 'measured'
-            : 'fallback',
-        })),
-      };
-    }
+    if (method === 'voices') return { voices: this.voiceRows() };
+    if (method === 'hoarseCheck') return this.startHoarseCheck(args);
     if (method === 'import') {
       const fileName = typeof args[0] === 'string' ? args[0] : '';
       const base64 = typeof args[1] === 'string' ? args[1] : '';
@@ -3572,7 +4373,7 @@ export class RvcWorld implements World {
       try {
         const done = importVoiceFile(this.voicesDir, fileName, Buffer.from(base64, 'base64'));
         this.log?.info('导入 RVC 音色', done);
-        return { ...done, voices: listVoices(this.voicesDir) };
+        return { ...done, voices: this.voiceRows() };
       } catch (err) {
         return { error: err instanceof Error ? err.message : String(err) };
       }
@@ -3623,6 +4424,7 @@ export class RvcWorld implements World {
     const name = typeof args[0] === 'string' ? args[0].trim() : '';
     const pthId = String(args[1] ?? '');
     const idxId = args[2] ? String(args[2]) : '';
+    const hoarseB64 = typeof args[3] === 'string' ? args[3] : '';
     if (!name) return { error: '请填写音色名称' };
     let pthPath = '';
     let idxPath: string | null = null;
@@ -3631,14 +4433,30 @@ export class RvcWorld implements World {
       idxPath = idxId ? this.uploadPath(idxId, 'index') : null;
       if (!existsSync(pthPath)) return { error: '没有收到 .pth 文件，请重新选择文件' };
       if (idxPath && !existsSync(idxPath)) return { error: '没有收到 .index 文件，请重新选择文件' };
+      const hoarseText = hoarseB64 ? Buffer.from(hoarseB64, 'base64').toString('utf8') : '';
+      if (hoarseText) {
+        try {
+          parseHoarseImport(hoarseText);
+        } catch (err) {
+          return { error: `沙哑度表 JSON 无法使用：${err instanceof Error ? err.message : String(err)}` };
+        }
+      }
       const base = voiceBaseName(name);
       if (listVoices(this.voicesDir).some((voice) => voice.name.toLowerCase() === base.toLowerCase())) {
         return { error: `音色 ${base} 已存在；先删除再导入` };
       }
       const done = installVoiceFiles(this.voicesDir, base, pthPath, idxPath);
       this.opts.cfg.voice = done.name;
-      this.log?.info('添加 RVC 音色', { name: done.name, bytes: done.bytes, index: done.index });
-      return { ...done, voices: listVoices(this.voicesDir) };
+      if (hoarseText) {
+        try {
+          importHoarseTable(this.opts.dataDir, done.name, this.voicesDir, hoarseText);
+        } catch (err) {
+          this.log?.warn('导入音色沙哑度表失败', { name: done.name, err: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      this.scheduleHoarseCheck(done.name);
+      this.log?.info('添加 RVC 音色', { name: done.name, bytes: done.bytes, index: done.index, hoarseJson: Boolean(hoarseText) });
+      return { ...done, voices: this.voiceRows() };
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) };
     } finally {
@@ -3663,9 +4481,18 @@ export class RvcWorld implements World {
     const name = typeof args[0] === 'string' ? args[0].trim() : '';
     const pthB64 = typeof args[2] === 'string' ? args[2] : '';
     const idxB64 = typeof args[4] === 'string' ? args[4] : '';
+    const hoarseB64 = typeof args[5] === 'string' ? args[5] : '';
     if (!name) return { error: '请填写音色名称' };
     if (!pthB64) return { error: '请选择 .pth 模型文件' };
     try {
+      const hoarseText = hoarseB64 ? Buffer.from(hoarseB64, 'base64').toString('utf8') : '';
+      if (hoarseText) {
+        try {
+          parseHoarseImport(hoarseText);
+        } catch (err) {
+          return { error: `沙哑度表 JSON 无法使用：${err instanceof Error ? err.message : String(err)}` };
+        }
+      }
       const base = voiceBaseName(name);
       if (listVoices(this.voicesDir).some((voice) => voice.name.toLowerCase() === base.toLowerCase())) {
         return { error: `音色 ${base} 已存在；先删除再导入` };
@@ -3678,10 +4505,109 @@ export class RvcWorld implements World {
       );
       // 与 GPT-SoVITS 的「添加音色」一致：新音色直接设为当前默认。
       this.opts.cfg.voice = done.name;
-      this.log?.info('添加 RVC 音色', { name: done.name, bytes: done.bytes, index: done.index });
-      return { ...done, voices: listVoices(this.voicesDir) };
+      if (hoarseText) {
+        try {
+          importHoarseTable(this.opts.dataDir, done.name, this.voicesDir, hoarseText);
+        } catch (err) {
+          this.log?.warn('导入音色沙哑度表失败', { name: done.name, err: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      this.scheduleHoarseCheck(done.name);
+      this.log?.info('添加 RVC 音色', { name: done.name, bytes: done.bytes, index: done.index, hoarseJson: Boolean(hoarseText) });
+      return { ...done, voices: this.voiceRows() };
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** 音色列表（带沙哑度表状态）：供音色页与各导入接口回包共用。 */
+  private voiceRows(): Array<Record<string, unknown>> {
+    return listVoices(this.voicesDir).map((voice) => {
+      const source = readHoarseTable(this.opts.dataDir, voice.name, this.voicesDir).source === 'cache'
+        ? 'measured'
+        : 'fallback';
+      const check = this.hoarseChecks.get(voice.name);
+      const hoarseState = check?.phase === 'working' ? 'measuring'
+        : check?.phase === 'error' ? 'failed'
+          : source;
+      return {
+        ...voice,
+        hoarseSource: source,
+        hoarseState,
+        ...(check?.phase === 'error' && check.error ? { hoarseError: check.error } : {}),
+      };
+    });
+  }
+
+  /** 音色页手动点「体检」：没有实测表时排队测量；已有表时直接返回。 */
+  private startHoarseCheck(args: unknown[]): Record<string, unknown> {
+    const name = typeof args[0] === 'string' ? args[0].trim() : '';
+    const force = args[1] === true;
+    let base = '';
+    try {
+      base = voiceBaseName(name);
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : String(err) };
+    }
+    const voice = listVoices(this.voicesDir).find((item) => item.name.toLowerCase() === base.toLowerCase());
+    if (!voice) return { error: `找不到音色：${base}` };
+    if (this.hoarseChecks.get(voice.name)?.phase === 'working') return { ok: true, state: 'measuring' };
+    if (!force && readHoarseTable(this.opts.dataDir, voice.name, this.voicesDir).source === 'cache') {
+      return { ok: true, state: 'measured' };
+    }
+    this.scheduleHoarseCheck(voice.name, force);
+    return { ok: true, state: 'measuring' };
+  }
+
+  /** 队列式后台体检：一个音色一次，跑完写 `<dataDir>/hoarse/<音色>.json`；没有实测表才自动排。 */
+  private scheduleHoarseCheck(voice: string, force = false): void {
+    if (this.stopped) return;
+    if (this.hoarseChecks.get(voice)?.phase === 'working') return;
+    if (!force && readHoarseTable(this.opts.dataDir, voice, this.voicesDir).source === 'cache') return;
+    this.hoarseChecks.set(voice, { phase: 'working', at: Date.now() });
+    this.hoarseQueue = this.hoarseQueue.then(() => this.runHoarseCheck(voice)).catch(() => undefined);
+  }
+
+  /** 最近一个带干声的会话里的 vocals / lead 作为体检源；没有就不体检并留下原因。 */
+  private hoarseMeasureSource(): string {
+    for (const session of listSessions(this.opts.dataDir)) {
+      const dir = sessionDir(this.opts.dataDir, session.id);
+      if (!dir) continue;
+      for (const rel of ['stems/lead.wav', 'stems/vocals.wav']) {
+        const path = join(dir, rel);
+        if (existsSync(path)) return path;
+      }
+    }
+    return '';
+  }
+
+  private async runHoarseCheck(voice: string): Promise<void> {
+    try {
+      if (this.stopped) throw new Error('RVC 服务已停止');
+      if (this.engineHeld) throw new Error('引擎已手动停止，未自动体检；启动引擎后可在音色页点「体检」');
+      const source = this.hoarseMeasureSource();
+      if (!source) throw new Error('没有可用于体检的干声（先完成一次翻唱，或导入沙哑度表 JSON）');
+      await this.ensureReady();
+      const engine = this.engine;
+      if (!engine?.ready()) {
+        throw new Error(engine?.state().detail || this.launchDetail || '引擎没有就绪');
+      }
+      const shifts = Array.from({ length: 32 }, (_, index) => index - 12);
+      const measured = await engine.hoarse({
+        input: source, voice, shifts, indexRate: 0.3, protect: 0.33,
+      });
+      const { table, samples } = tableFromCounts(measured.counts, measured.hoarse);
+      writeHoarseTable(this.opts.dataDir, voice, this.voicesDir, table, {
+        samples, source, elapsedMs: measured.ms, shifts: measured.shifts,
+      });
+      this.hoarseChecks.delete(voice);
+      this.log?.info('RVC 音色沙哑度体检完成', { voice, ms: measured.ms, frames: measured.frames });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.hoarseChecks.set(voice, { phase: 'error', error: message, at: Date.now() });
+      this.log?.info('RVC 音色沙哑度体检未完成', { voice, error: message });
+    } finally {
+      this.armIdle();
     }
   }
 
@@ -3692,7 +4618,7 @@ export class RvcWorld implements World {
       const done = removeVoiceFile(this.voicesDir, name);
       if (this.opts.cfg.voice.trim() === done.name) this.opts.cfg.voice = '';
       this.log?.info('删除 RVC 音色', done);
-      return { ...done, voices: listVoices(this.voicesDir) };
+      return { ...done, voices: this.voiceRows() };
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) };
     }
@@ -4159,6 +5085,18 @@ export function resolveRemixMix(
     out.dereverbStrength = clampNumber(raw.dereverbStrength, 0, 1, session.mix.dereverbStrength ?? 0.6);
   }
   return out;
+}
+
+/** 成品路径去掉扩展名（out/mix-3.wav → out/mix-3），配套的 .ops / .prev 文件按它命名。 */
+function outputBase(rel: string): string {
+  return rel.replace(/\.[a-z0-9]+$/i, '');
+}
+
+/** 当前成品路径：session.workingOutput 合法就用它，否则把最新一条成品当作当前（旧会话没有该字段）。 */
+function workingOutputPath(session: RefineSession): string {
+  const list = session.outputs ?? [];
+  if (session.workingOutput && list.some((item) => item.path === session.workingOutput)) return session.workingOutput;
+  return list.length ? list[list.length - 1]!.path : '';
 }
 
 const silentLogger: Logger = {

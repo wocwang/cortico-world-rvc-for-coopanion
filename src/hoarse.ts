@@ -225,7 +225,7 @@ export function writeHoarseTable(
   voice: string,
   voicesDir: string,
   table: number[],
-  options: { samples?: number[]; source?: string; elapsedMs?: number; shifts?: unknown } = {},
+  options: { samples?: number[]; source?: string; elapsedMs?: number; shifts?: unknown; measuredAt?: string } = {},
 ): HoarseCache {
   const fingerprint = voiceFingerprint(voicesDir, voice);
   if (!fingerprint) throw new Error(`找不到音色文件：${join(voicesDir, `${voice}.pth`)}`);
@@ -240,7 +240,7 @@ export function writeHoarseTable(
     voiceMtimeMs: fingerprint.mtimeMs,
     table: values,
     samples: options.samples ?? new Array(HOARSE_LEN).fill(0),
-    measuredAt: new Date().toISOString(),
+    measuredAt: options.measuredAt ?? new Date().toISOString(),
     ...(options.source ? { source: options.source } : {}),
     ...(options.elapsedMs !== undefined ? { elapsedMs: options.elapsedMs } : {}),
     ...(options.shifts !== undefined ? { shifts: options.shifts } : {}),
@@ -249,4 +249,73 @@ export function writeHoarseTable(
   mkdirSync(join(dataDir, 'hoarse'), { recursive: true });
   writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
   return record;
+}
+
+export interface ImportedHoarseTable {
+  table: number[];
+  samples?: number[];
+  measuredAt?: string;
+  voice?: string;
+}
+
+/**
+ * 解析用户导入的沙哑度表 JSON。
+ * 接受本插件导出的缓存格式（`{version:1, from:42, table:[44], ...}`）、`{table:[44]}` 或直接 44 个数的数组；
+ * RVC 训练目录里的 config.json（训练参数）不是沙哑度表，会给出明确提示。
+ */
+export function parseHoarseImport(text: string): ImportedHoarseTable {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error('不是合法的 JSON 文件');
+  }
+  const obj = Array.isArray(raw)
+    ? { table: raw }
+    : raw && typeof raw === 'object'
+      ? (raw as Record<string, unknown>)
+      : null;
+  if (!obj) throw new Error('JSON 里没有沙哑度表');
+  if ('version' in obj && Number(obj.version) !== HOARSE_CACHE_VERSION) {
+    throw new Error(`沙哑度表版本不支持（需要 version=${HOARSE_CACHE_VERSION}）`);
+  }
+  if ('from' in obj && Number(obj.from) !== HOARSE_FROM) {
+    throw new Error(`沙哑度表起点不支持（需要 from=${HOARSE_FROM}）`);
+  }
+  const rawTable = obj.table;
+  if (!Array.isArray(rawTable) || rawTable.length !== HOARSE_LEN) {
+    throw new Error(`不是沙哑度表：需要 ${HOARSE_LEN} 个数的 table 数组（RVC 训练目录里的 config.json 是训练参数，不是沙哑度表）`);
+  }
+  const table = rawTable.map((value) => Number(value));
+  if (!table.every((value) => Number.isFinite(value) && value >= 0 && value <= 1)) {
+    throw new Error('沙哑度表数值无效：每格应为 0 到 1 之间的数');
+  }
+  let samples: number[] | undefined;
+  if (Array.isArray(obj.samples) && obj.samples.length === HOARSE_LEN) {
+    const values = obj.samples.map((value) => Number(value));
+    if (values.every((value) => Number.isFinite(value) && value >= 0)) samples = values;
+  }
+  const measuredAt = typeof obj.measuredAt === 'string' && obj.measuredAt.trim() ? obj.measuredAt : undefined;
+  const voice = typeof obj.voice === 'string' && obj.voice.trim() ? obj.voice : undefined;
+  return {
+    table,
+    ...(samples ? { samples } : {}),
+    ...(measuredAt ? { measuredAt } : {}),
+    ...(voice ? { voice } : {}),
+  };
+}
+
+/** 导入沙哑度表并按当前权重指纹落盘；返回写入的记录。 */
+export function importHoarseTable(
+  dataDir: string,
+  voice: string,
+  voicesDir: string,
+  text: string,
+): HoarseCache {
+  const parsed = parseHoarseImport(text);
+  return writeHoarseTable(dataDir, voice, voicesDir, parsed.table, {
+    ...(parsed.samples ? { samples: parsed.samples } : {}),
+    ...(parsed.measuredAt ? { measuredAt: parsed.measuredAt } : {}),
+    source: parsed.voice ? `imported:${parsed.voice}` : 'imported',
+  });
 }

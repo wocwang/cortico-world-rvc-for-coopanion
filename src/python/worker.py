@@ -25,6 +25,11 @@ stdout 只放协议行（原 fd 被 dup 出来单独写，其余输出统统改�
   {"op":"restoreRange","id":7,"conv":"vocals/conv.wav","backup":"segments/s2.bak.wav",
    "start":1764000,"end":2205000}  # start/end 是整数样本
   {"op":"peaks","id":6,"path":"vocals/conv.wav","buckets":1200}
+  {"op":"mixerSpec","id":9,"path":"stems/vocals.wav"}
+  {"op":"mixerAccomp","id":10,"inst":"stems/inst.wav","back":"","backGain":0.4,
+   "shift":-2,"output":"out/mixer-accomp-m2.wav"}
+  {"op":"mixerPhrase","id":11,"stem":"stems/vocals.wav","inst":"stems/inst.wav",
+   "startSec":12.0,"endSec":20.0,"f0Curve":[220.0,0.0],"pitch":2,"output":"tmp/phrase.wav"}
   {"op":"master","id":8,"input":"out/mix-1.wav","output":"out/master-1.wav",
    "format":"wav","targetLufs":-14,"ceilingDb":-1}
   {"op":"shutdown"}
@@ -48,6 +53,69 @@ import time
 import traceback
 from io import BytesIO
 from pathlib import Path
+
+
+def _register_runtime_dll_dirs() -> None:
+    """把共享运行时的 CUDA / cuDNN / onnxruntime DLL 目录加进 Windows 的 DLL 搜索路径。
+
+    Python 3.8 起扩展模块加载不再只看 PATH；onnxruntime-gpu 需要的 cudnn64_9 / cublas64_12
+    在共享运行时的 torch\\lib 里，不调用 os.add_dll_directory 会报「DLL 初始化例程失败」。
+    """
+    if os.name != "nt":
+        return
+    candidates = []
+    try:
+        import importlib.util
+        import sysconfig
+
+        for name in ("torch", "onnxruntime"):
+            try:
+                spec = importlib.util.find_spec(name)
+            except Exception:
+                spec = None
+            origin = getattr(spec, "origin", None) if spec else None
+            if origin:
+                package = os.path.dirname(os.path.abspath(origin))
+                candidates.append(os.path.join(package, "lib"))
+                candidates.append(os.path.join(package, "capi"))
+        for key in ("purelib", "platlib"):
+            purelib = sysconfig.get_paths().get(key)
+            if not purelib:
+                continue
+            candidates.append(os.path.join(purelib, "torch", "lib"))
+            candidates.append(os.path.join(purelib, "onnxruntime", "capi"))
+            candidates.append(os.path.join(purelib, "ctranslate2"))
+        for base in (sys.base_prefix, sys.prefix, sys.exec_prefix):
+            if not base:
+                continue
+            site = os.path.join(base, "Lib", "site-packages")
+            candidates.append(os.path.join(site, "torch", "lib"))
+            candidates.append(os.path.join(site, "onnxruntime", "capi"))
+            candidates.append(os.path.join(base, "Library", "bin"))
+            candidates.append(os.path.join(base, "Scripts"))
+    except Exception:
+        pass
+    seen = set()
+    existing = []
+    for path in candidates:
+        if not path or not os.path.isdir(path):
+            continue
+        full = os.path.abspath(path)
+        key = os.path.normcase(full)
+        if key in seen:
+            continue
+        seen.add(key)
+        existing.append(full)
+    if not existing:
+        return
+    add_dll_dir = getattr(os, "add_dll_directory", None)
+    if add_dll_dir is not None:
+        for path in existing:
+            try:
+                add_dll_dir(path)
+            except Exception:
+                pass
+    os.environ["PATH"] = os.pathsep.join(existing + [os.environ.get("PATH", "")])
 
 
 def _is_foreign_tools(path: str, root: str) -> bool:
@@ -1341,6 +1409,30 @@ def _flush_cuda() -> None:
         pass
 
 
+def _replace_with_retry(src: str, dst: str, attempts: int = 8) -> None:
+    """用临时文件覆盖目标文件（conv / 成品）；被杀毒或播放器短暂占用时短重试并给出明确原因。"""
+    last = None
+    for index in range(max(1, attempts)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as error:
+            # Windows 的共享冲突 / 拒绝访问：winerror 5、32、33；其它错误直接抛。
+            lock_error = isinstance(error, PermissionError) or getattr(error, "winerror", None) in (5, 32, 33)
+            if not lock_error:
+                raise
+            last = error
+            time.sleep(0.08 * (index + 1))
+    try:
+        if os.path.exists(src):
+            os.remove(src)
+    except OSError:
+        pass
+    raise RuntimeError(
+        "无法写入 %s：文件可能正在播放或被其它程序占用，请停止播放 / 关闭占用后重试（%s）" % (dst, last)
+    )
+
+
 def _cached_separator(state: dict, kind: str, model_path: str, build, on_load=None):
     """按模型路径缓存分离器；缓存被清或路径变了就重建。"""
     if state[kind] is not None and state[kind + "Path"] == model_path:
@@ -1368,6 +1460,9 @@ def main() -> int:
     def emit(obj) -> None:
         proto.write(json.dumps(obj, ensure_ascii=False) + "\n")
         proto.flush()
+
+    # 在 import torch / onnxruntime / RVC 之前先把共享运行时的 CUDA、cuDNN、onnxruntime DLL 目录挂上。
+    _register_runtime_dll_dirs()
 
     if not os.path.isdir(root):
         emit({"type": "fatal", "error": "推理代码目录不存在：%s" % root})
@@ -3056,7 +3151,7 @@ def main() -> int:
             os.makedirs(os.path.dirname(os.path.abspath(conv_path)), exist_ok=True)
             shutil.copyfile(conv_path, backup_path)
             sf.write(tmp_path, conv, 44100, subtype="FLOAT")
-            os.replace(tmp_path, conv_path)
+            _replace_with_retry(tmp_path, conv_path)
         except Exception:
             try:
                 os.remove(tmp_path)
@@ -3245,7 +3340,7 @@ def main() -> int:
                             sink.write(np.clip(chunk[mid] * gain[mid][:, None], -1.0, 1.0).astype(np.float32))
                             pos += n
                 if fmt == "wav":
-                    os.replace(tmp, output)
+                    _replace_with_retry(tmp, output)
                 else:
                     with open(tmp, "rb") as src, open(output, "wb") as dst:
                         wav2(src, dst, fmt)
@@ -3407,7 +3502,7 @@ def main() -> int:
                             sink.write(np.clip(chunk[mid] * gain[mid], -1.0, 1.0).astype(np.float32))
                             pos += n
                 if fmt == "wav":
-                    os.replace(tmp, output)
+                    _replace_with_retry(tmp, output)
                 else:
                     with open(tmp, "rb") as src, open(output, "wb") as dst:
                         wav2(src, dst, fmt)
@@ -3627,7 +3722,7 @@ def main() -> int:
             sf.write(tmp, conv, out_sr, subtype="FLOAT")
             if int(sf.info(tmp).frames) != total:
                 raise ValueError("拼接后的长度与原文件不一致")
-            os.replace(tmp, conv_path)
+            _replace_with_retry(tmp, conv_path)
         except Exception:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": "写回失败：%s" % traceback.format_exc()[-800:]})
             return
@@ -3691,6 +3786,335 @@ def main() -> int:
             "peaks": {"buckets": buckets, "frames": n, "min": low, "max": high},
         })
 
+    def mixer_spec(req: dict) -> None:
+        """调音台频谱：CQT（MIDI 36–96，每半音 3 格），uint8 矩阵 base64 回传，客户端 Canvas 绘制。
+
+        时间方向目标 50 fps（20 ms 一列），长音频按 2 的幂降采样，矩阵列数不超过 maxFrames。
+        不依赖 PIL / matplotlib，只读音频、不写文件。
+        """
+        import base64
+
+        import numpy as np
+        import soundfile as sf
+
+        req_id = req.get("id")
+        path = req.get("path") or ""
+        if not path or not os.path.isfile(path):
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "读不到音频：%s" % path})
+            return
+        began = time.time()
+        try:
+            from scipy.signal import resample_poly
+
+            import librosa
+
+            # 不用 librosa.load：当前运行时里它可能卡住；soundfile 读、scipy 重采样。
+            data, sr = sf.read(path, dtype="float32", always_2d=True)
+            mono = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
+            mono = np.asarray(mono, dtype=np.float32)
+            if int(sr) != 16000:
+                common = math.gcd(int(sr), 16000)
+                mono = resample_poly(mono, 16000 // common, int(sr) // common).astype(np.float32)
+            duration = float(mono.shape[0]) / 16000.0
+            max_frames = int(np.clip(int(req.get("maxFrames") or 12000), 600, 60000))
+            rate = 50.0
+            while rate > 1.0 and duration * rate > max_frames:
+                rate /= 2.0
+            hop = max(1, int(round(16000.0 / rate)))
+            midi_low = 36
+            bins = 180
+            # 等价的 librosa.midi_to_hz(36) = 65.406 Hz；直接算，避免依赖不同版本的 API。
+            fmin = 440.0 * (2.0 ** ((midi_low - 69) / 12.0))
+            if mono.size < 2048:
+                mono = np.pad(mono, (0, 2048 - mono.size))
+            cqt = np.abs(librosa.cqt(
+                mono, sr=16000, hop_length=hop, fmin=fmin, n_bins=bins, bins_per_octave=36,
+            ))
+            peak = float(np.max(cqt)) if cqt.size else 0.0
+            if peak > 0:
+                db = 20.0 * np.log10(np.maximum(cqt / peak, 1e-9))
+                value = np.clip((db + 72.0) / 72.0, 0.0, 1.0)
+                grid = np.round(value * 255.0).astype(np.uint8)
+            else:
+                grid = np.zeros(cqt.shape, dtype=np.uint8)
+            cols = int(grid.shape[1])
+            payload = base64.b64encode(np.ascontiguousarray(grid).tobytes()).decode("ascii")
+        except Exception:
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": "频谱计算失败：%s" % traceback.format_exc()[-800:]})
+            return
+        emit({
+            "type": "result",
+            "id": req_id,
+            "ok": True,
+            "ms": int((time.time() - began) * 1000),
+            "spec": {
+                "bins": int(grid.shape[0]),
+                "midiLow": midi_low,
+                "binsPerSemitone": 3,
+                "frames": cols,
+                "frameRate": round(16000.0 / hop, 4),
+                "durationSec": round(duration, 3),
+                "format": "u8",
+                "data": payload,
+            },
+        })
+
+    def mixer_accomp(req: dict) -> None:
+        """调音台伴奏：inst + back×backGain 按 shift 半音移调（保持共振峰与时长），写缓存 WAV。"""
+        import numpy as np
+        import soundfile as sf
+
+        req_id = req.get("id")
+        inst_path = req.get("inst") or ""
+        output = req.get("output") or ""
+        if not inst_path or not os.path.isfile(inst_path):
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "读不到伴奏分轨：%s" % inst_path})
+            return
+        if not output:
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "error": "没有指定伴奏输出路径"})
+            return
+        began = time.time()
+        try:
+            shift = int(req.get("shift") or 0)
+            raw_gain = req.get("backGain")
+            back_gain = 0.4 if raw_gain is None else float(raw_gain)
+            inst, sr = sf.read(inst_path, dtype="float32", always_2d=True)
+            matrix = inst.T.astype(np.float32)  # (channels, samples)
+            if matrix.shape[0] > 2:
+                matrix = matrix.mean(axis=0, keepdims=True)
+            back_path = req.get("back") or ""
+            if back_path and os.path.isfile(back_path) and back_gain != 0.0:
+                back, bsr = sf.read(back_path, dtype="float32", always_2d=True)
+                if int(bsr) != int(sr):
+                    raise ValueError("和声分轨采样率 %d 与伴奏 %d 不一致" % (int(bsr), int(sr)))
+                bm = back.T.astype(np.float32)
+                if bm.shape[0] != matrix.shape[0]:
+                    if bm.shape[0] == 1:
+                        bm = np.repeat(bm, matrix.shape[0], axis=0)
+                    elif matrix.shape[0] == 1:
+                        matrix = np.repeat(matrix, bm.shape[0], axis=0)
+                    else:
+                        bm = bm.mean(axis=0, keepdims=True)
+                        matrix = matrix.mean(axis=0, keepdims=True)
+                total = max(matrix.shape[1], bm.shape[1])
+                mixed = np.zeros((matrix.shape[0], total), dtype=np.float32)
+                mixed[:, :matrix.shape[1]] += matrix
+                mixed[:, :bm.shape[1]] += bm * back_gain
+                matrix = mixed
+            if shift:
+                moved = _shift_stem(matrix, int(sr), shift)
+                if moved is None:
+                    raise RuntimeError("伴奏移调失败：ffmpeg rubberband 不可用或输出为空")
+                matrix = moved
+            matrix = np.nan_to_num(np.asarray(matrix, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+            peak = float(np.max(np.abs(matrix))) if matrix.size else 0.0
+            if peak > 1.0:
+                matrix = matrix / peak
+            os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+            tmp = output + ".tmp.wav"
+            sf.write(tmp, matrix.T, int(sr), subtype="PCM_16")
+            _replace_with_retry(tmp, output)
+        except Exception:
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": "伴奏移调失败：%s" % traceback.format_exc()[-800:]})
+            return
+        emit({
+            "type": "result",
+            "id": req_id,
+            "ok": True,
+            "ms": int((time.time() - began) * 1000),
+            "sampleRate": int(sr),
+            "durationSec": round(float(matrix.shape[1]) / float(sr), 3),
+            "shift": shift,
+        })
+
+    def mixer_phrase(req: dict) -> None:
+        """调音台「合成人声」试听：按给定 f0 曲线局部渲染一段干声，写临时 WAV，不改会话。
+
+        vocOnly=True 时只输出合成人声（伴奏由浏览器播放层单独叠加并实时调音量）；
+        缺省仍按 0.6 叠加伴奏，兼容旧调用。
+        """
+        import shutil
+        import tempfile
+
+        import numpy as np
+        import soundfile as sf
+        from scipy.signal import resample_poly
+
+        req_id = req.get("id")
+        stem = req.get("stem") or ""
+        output = req.get("output") or ""
+        if not stem or not os.path.isfile(stem):
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "读不到人声分轨：%s" % stem})
+            return
+        if not output:
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "error": "没有指定试听输出路径"})
+            return
+        try:
+            start_sec = float(req.get("startSec"))
+            end_sec = float(req.get("endSec"))
+        except (TypeError, ValueError):
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "error": "试听区间无效"})
+            return
+        if not (np.isfinite(start_sec) and np.isfinite(end_sec)) or end_sec - start_sec < 0.05:
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "error": "试听区间至少 0.05 秒"})
+            return
+        if end_sec - start_sec > 30.0:
+            end_sec = start_sec + 30.0
+        voice_name = (req.get("voice") or "").strip() or default_voice
+        try:
+            load_voice(voice_name)
+        except Exception as error:
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "error": str(error)})
+            return
+        began = time.time()
+        out_sr = 44100
+        context = 0.6
+        pitch = int(round(float(req.get("pitch") or 0)))
+        index_rate = float(req.get("indexRate", 0.3))
+        protect = float(req.get("protect", 0.33))
+        high_guard_on = _req_switch(req, "highGuard", "RVC_HIGH_GUARD", "1")
+        breath_guard_on = _req_switch(req, "breathGuard", "RVC_BREATH_GUARD", "1")
+        high_rescue_on = _req_switch(req, "highRescue", "RVC_HIGH_RESCUE", "1")
+        silence_chunk_on = _req_switch(req, "silenceChunk", "RVC_SILENCE_CHUNK", "0")
+        octave_fix_on = _req_switch(req, "f0OctaveFix", "RVC_F0_OCTAVE_FIX", "0")
+        req_f0 = req_f0_method(req)
+        expected = 0
+        try:
+            info = sf.info(stem)
+            stem_sr = int(info.samplerate) or out_sr
+            stem_duration = int(info.frames) / float(stem_sr)
+            start_sec = max(0.0, min(start_sec, max(0.0, stem_duration - 0.05)))
+            end_sec = max(start_sec + 0.05, min(end_sec, stem_duration))
+            win_start = max(0.0, start_sec - context)
+            win_end = min(stem_duration, end_sec + context)
+            read_start = max(0, int(round(win_start * stem_sr)))
+            read_frames = max(1, int(round(win_end * stem_sr)) - read_start)
+            window, window_sr = sf.read(stem, start=read_start, frames=read_frames, dtype="float32", always_2d=True)
+            mono = window.mean(axis=1).astype(np.float32)
+            if int(window_sr) != out_sr:
+                g = math.gcd(int(window_sr), out_sr)
+                mono = resample_poly(mono, out_sr // g, int(window_sr) // g).astype(np.float32)
+            source_curve = _request_f0_curve(req)
+            window_curve = None
+            if source_curve is not None:
+                first = max(0, int(round(win_start * 100.0)))
+                last = min(int(source_curve.size), int(round(win_end * 100.0)) + 1)
+                if last > first:
+                    window_curve = source_curve[first:last]
+            warm = tempfile.mkdtemp(prefix="rvc-phrase-")
+            win_path = os.path.join(warm, "window.wav")
+            try:
+                sf.write(win_path, mono, out_sr, subtype="PCM_16")
+                sample_rate, piece, _rescue_stats, _forced_frames = run_vc(
+                    win_path, pitch, index_rate, protect, True,
+                    f0_curve=window_curve, f0_method_override=req_f0,
+                    silence_chunk=silence_chunk_on, f0_octave_fix=octave_fix_on,
+                    rescue_enabled=high_rescue_on,
+                    forced_span=(
+                        max(0, int(round((start_sec - win_start) * 100.0))),
+                        max(0, int(round((end_sec - win_start) * 100.0))),
+                    ),
+                )
+            finally:
+                shutil.rmtree(warm, ignore_errors=True)
+            if piece is None:
+                raise RuntimeError(_last_line(sample_rate))
+            model_sr = int(sample_rate)
+            piece = np.asarray(piece)
+            if piece.ndim > 1:
+                piece = piece.mean(axis=1)
+            piece = piece.astype(np.float32) / 32768.0 if piece.dtype.kind in "iu" else piece.astype(np.float32)
+            if model_sr != out_sr:
+                g = math.gcd(model_sr, out_sr)
+                piece = resample_poly(piece, out_sr // g, model_sr // g).astype(np.float32)
+            try:
+                piece, _hs, _bs = output_guard(
+                    piece, mono, out_sr, out_sr, pitch=pitch,
+                    high_enabled=high_guard_on, breath_enabled=breath_guard_on,
+                )
+            except Exception as error:
+                print("[rvc] 试听气声保护跳过：%s" % error, file=sys.stderr)
+            # piece 只覆盖窗口 [win_start, win_end]，按窗口内偏移裁出选区（不是整首绝对时间）
+            offset = max(0, int(round((start_sec - win_start) * out_sr)))
+            expected = max(1, int(round((end_sec - start_sec) * out_sr)))
+            voc = piece[offset:offset + expected].astype(np.float32)
+            if voc.size < expected:
+                voc = np.pad(voc, (0, expected - voc.size))
+            voc = voc[:expected]
+            active = voc[np.abs(voc) > 0.01]
+            if active.size:
+                rms = float(np.sqrt(np.mean(active.astype(np.float64) ** 2)))
+                if rms > 1e-4:
+                    voc = voc * (10.0 ** (-17.0 / 20.0) / rms)
+            # 伴奏：inst + back×backGain，按 accShift 半音移调后切同一区间。
+            # vocOnly=True（调音台「合成人声」）时只返回纯合成人声，伴奏由浏览器单独成轨叠加，
+            # 这样播放中能实时调伴奏比例而不用重新合成；缺省仍按 0.6 混伴奏，兼容旧调用。
+            voc_only = bool(req.get("vocOnly"))
+            mix = voc
+            if not voc_only:
+                acc = np.zeros(expected, dtype=np.float32)
+                acc_shift = int(round(float(req.get("accShift") or 0)))
+                inst_path = req.get("inst") or ""
+
+                def read_acc(path, gain):
+                    info2 = sf.info(path)
+                    sr2 = int(info2.samplerate) or out_sr
+                    s2 = max(0, int(round(start_sec * sr2)))
+                    n2 = max(1, int(round((end_sec - start_sec) * sr2)))
+                    data2, sr2 = sf.read(path, start=s2, frames=n2, dtype="float32", always_2d=True)
+                    mono2 = data2.mean(axis=1).astype(np.float32) * gain
+                    if int(sr2) != out_sr:
+                        g2 = math.gcd(int(sr2), out_sr)
+                        mono2 = resample_poly(mono2, out_sr // g2, int(sr2) // g2).astype(np.float32)
+                    if mono2.size < expected:
+                        mono2 = np.pad(mono2, (0, expected - mono2.size))
+                    return mono2[:expected]
+
+                if inst_path and os.path.isfile(inst_path):
+                    try:
+                        acc = acc + read_acc(inst_path, 1.0)
+                        back_path = req.get("back") or ""
+                        back_gain = float(req.get("backGain", 0.4))
+                        if back_path and os.path.isfile(back_path) and back_gain != 0.0:
+                            acc = acc + read_acc(back_path, back_gain)
+                        if acc_shift:
+                            shifted = _shift_stem(acc, out_sr, acc_shift)
+                            if shifted is not None:
+                                shifted = np.asarray(shifted, dtype=np.float32).reshape(-1)
+                                if shifted.size < expected:
+                                    shifted = np.pad(shifted, (0, expected - shifted.size))
+                                acc = shifted[:expected]
+                            else:
+                                print("[rvc] 试听伴奏移调失败，只放人声", file=sys.stderr)
+                    except Exception as error:
+                        print("[rvc] 试听伴奏读取失败：%s" % error, file=sys.stderr)
+                mix = acc * 0.6 + voc
+            peak = float(np.abs(mix).max()) if mix.size else 0.0
+            if peak > 0.95:
+                mix = mix * (0.95 / peak)
+            fade = min(int(0.02 * out_sr), expected // 2)
+            if fade > 0:
+                ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+                mix[:fade] *= ramp
+                mix[-fade:] *= ramp[::-1]
+            os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+            tmp = output + ".tmp.wav"
+            sf.write(tmp, mix, out_sr, subtype="PCM_16")
+            _replace_with_retry(tmp, output)
+        except Exception:
+            emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": "试听渲染失败：%s" % traceback.format_exc()[-1200:]})
+            return
+        emit({
+            "type": "result",
+            "id": req_id,
+            "ok": True,
+            "ms": int((time.time() - began) * 1000),
+            "sampleRate": out_sr,
+            "durationSec": round(expected / float(out_sr), 3),
+            "startSec": round(start_sec, 3),
+            "endSec": round(end_sec, 3),
+        })
+
     def restore_range(req: dict) -> None:
         """用段落备份逐样本还原 conv 的一段：不跑模型、不做淡化，样本级一致。"""
         import shutil
@@ -3734,7 +4158,7 @@ def main() -> int:
             sf.write(tmp, conv, int(sr), subtype="FLOAT")
             if int(sf.info(tmp).frames) != total:
                 raise ValueError("还原后的长度与原文件不一致")
-            os.replace(tmp, conv_path)
+            _replace_with_retry(tmp, conv_path)
         except ValueError as error:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "param", "error": str(error)})
             return
@@ -3786,7 +4210,7 @@ def main() -> int:
                 sink.write("time,f0\n")
                 for index, value in enumerate(f0):
                     sink.write("%.3f,%.3f\n" % (index / 100.0, float(value)))
-            os.replace(tmp, output)
+            _replace_with_retry(tmp, output)
         except Exception:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "decode", "error": "写 CSV 失败：%s" % traceback.format_exc()[-800:]})
             return
@@ -3935,7 +4359,7 @@ def main() -> int:
             os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
             tmp = output + ".tmp.wav"
             write_audio(tmp, processed.T, 44100, fmt)
-            os.replace(tmp, output)
+            _replace_with_retry(tmp, output)
         except Exception:
             emit({"type": "result", "id": req_id, "ok": False, "kind": "infer", "error": "母带处理失败：%s" % traceback.format_exc()[-1200:]})
             return
@@ -3971,6 +4395,9 @@ def main() -> int:
             "encode": encode,
             "convertRange": convert_range,
             "peaks": peaks,
+            "mixerSpec": mixer_spec,
+            "mixerAccomp": mixer_accomp,
+            "mixerPhrase": mixer_phrase,
             "restoreRange": restore_range,
             "f0": export_f0,
             "hoarse": measure_hoarse,
@@ -3981,6 +4408,19 @@ def main() -> int:
             continue
         try:
             handler(req)
+        except Exception as error:
+            # 单条指令的未捕获异常不能带走整个常驻进程，回一条失败结果让面板显示原因。
+            print("[rvc] 指令 %s 执行异常：%s" % (op, traceback.format_exc()[-1600:]), file=sys.stderr)
+            try:
+                emit({
+                    "type": "result",
+                    "id": req.get("id"),
+                    "ok": False,
+                    "kind": "infer",
+                    "error": "RVC worker 内部错误：%s" % _last_line(str(error))[:400],
+                })
+            except Exception:
+                pass
         finally:
             # 整首重跑/切片推理会留下大量已释放但不还给系统的堆；不收缩的话，
             # 反复重跑会把提交内存越推越高，最后连 30 MB 的分配都失败。

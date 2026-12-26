@@ -217,11 +217,10 @@ describe('默认音色回落', () => {
 });
 
 describe('World 面板数据面', () => {
-  it('声明五个面板（含调音台），配置组交给框架', async () => {
+  it('声明四个面板，配置组交给框架', async () => {
     const { world } = await makeWorld();
     const decl = world.webUi('zh');
-    expect(decl.panels?.map((p) => p.id)).toEqual(['service', 'convert', 'cover', 'mixer', 'voices']);
-    expect(decl.panels?.find((p) => p.id === 'mixer')?.title).toBe('调音台');
+    expect(decl.panels?.map((p) => p.id)).toEqual(['service', 'convert', 'cover', 'voices']);
     expect(decl.config?.map((g) => g.id)).toEqual(['world:rvc', 'world:rvc:advanced', 'world:rvc:defaults', 'world:rvc:service']);
     expect(world.webUi('en').panels?.[0]?.title).toBe('Service');
   });

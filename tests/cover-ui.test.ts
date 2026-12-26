@@ -72,14 +72,16 @@ describe('结果编辑选择会话后的跳转', () => {
     expect(block).toContain('drawWave()');
   });
 
-  it('从最近翻唱点「继续编辑」保留回到顶部主表单的跳转', () => {
+  it('从最近翻唱点「继续编辑」直接打开全屏调音台并选中该会话', () => {
     const start = client.indexOf('ui.button(t.recentResume');
     const end = client.indexOf('ui.button(t.recentExport', start);
     expect(start).toBeGreaterThanOrEqual(0);
     expect(end).toBeGreaterThan(start);
     const block = client.slice(start, end);
     expect(block).toContain('chooseSession(s.id)');
-    expect(block).toContain("sheet.scrollIntoView({ behavior: 'smooth', block: 'start' })");
+    expect(block).toContain("window.open(mixerUrl(window.location, s.id), '_blank')");
+    expect(block).not.toContain('scrollIntoView');
+    expect(block).toContain('t.recentResumeTitle');
   });
 
   it('选跑调区间只展开折叠卡，不滚动页面', () => {

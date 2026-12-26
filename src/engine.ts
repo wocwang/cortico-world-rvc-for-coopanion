@@ -26,7 +26,7 @@ export type RvcErrorStage = 'separate' | 'convert' | 'mix';
 
 export class RvcError extends Error {
   constructor(
-    readonly kind: 'param' | 'decode' | 'infer' | 'unavailable',
+    readonly kind: 'param' | 'decode' | 'infer' | 'unavailable' | 'cancelled',
     message: string,
     readonly stage?: RvcErrorStage,
   ) {
@@ -440,6 +440,20 @@ export interface ConvertDone {
   restored?: { start: number; end: number };
   /** 波形包络：每个桶的 min/max 与总帧数。 */
   peaks?: { buckets: number; frames: number; min: number[]; max: number[] };
+  /** 试听片段（op=mixerPhrase）：实际渲染区间。 */
+  startSec?: number;
+  endSec?: number;
+  /** 调音台频谱矩阵（op=mixerSpec）。 */
+  spec?: {
+    bins: number;
+    midiLow: number;
+    binsPerSemitone: number;
+    frames: number;
+    frameRate: number;
+    durationSec: number;
+    format: 'u8';
+    data: string;
+  };
   /** 音高导出：帧数、帧率与时长。 */
   frames?: number;
   frameRate?: number;
@@ -525,6 +539,73 @@ export interface F0Done {
   durationSec: number;
 }
 
+/** 调音台频谱：对一条分轨算 MIDI 36–96、每半音 3 格的 CQT 矩阵（uint8，base64）。 */
+export interface MixerSpecRequest {
+  path: string;
+  /** 矩阵列数上限（默认 12000）；超过时 worker 自动降低时间分辨率。 */
+  maxFrames?: number;
+}
+
+export interface MixerSpecDone {
+  ms: number;
+  bins: number;
+  midiLow: number;
+  binsPerSemitone: number;
+  frames: number;
+  /** 列/秒（长音频会低于 50）。 */
+  frameRate: number;
+  durationSec: number;
+  format: 'u8';
+  /** base64，行优先：bins 行（低音→高音）× frames 列。 */
+  data: string;
+}
+
+/** 调音台伴奏：inst（可选叠加 back×backGain）按半音移调，写 WAV 缓存文件。 */
+export interface MixerAccompRequest {
+  inst: string;
+  back?: string;
+  backGain?: number;
+  shift: number;
+  output: string;
+}
+
+export interface MixerAccompDone {
+  ms: number;
+  sampleRate: number;
+  durationSec: number;
+  shift: number;
+}
+
+/** 调音台「她的声音」试听：对干声窗口按 f0 曲线局部渲染并混伴奏，写临时 WAV。 */
+export interface MixerPhraseRequest extends RequestToggles {
+  stem: string;
+  inst?: string;
+  back?: string;
+  backGain?: number;
+  voice?: string;
+  startSec: number;
+  endSec: number;
+  /** 整首 10 ms 一帧的目标 f0（Hz，0 = 清音）。 */
+  f0Curve: number[];
+  /** RVC 应用的变调（半音）。 */
+  pitch: number;
+  indexRate?: number;
+  protect?: number;
+  /** 伴奏相对当前已移调 inst 分轨还要再移的半音数。 */
+  accShift?: number;
+  /** 只输出合成人声、不混伴奏（调音台「合成人声」在浏览器端单独叠加伴奏并实时调音量）。 */
+  vocOnly?: boolean;
+  output: string;
+}
+
+export interface MixerPhraseDone {
+  ms: number;
+  sampleRate: number;
+  durationSec: number;
+  startSec: number;
+  endSec: number;
+}
+
 /** 母带：按目标响度整体增益 + 真峰值限幅；只读文件，不跑模型。 */
 export interface MasterRequest {
   /** 输入混音（任意采样率/声道，worker 会解码成 44.1 kHz 立体声）。 */
@@ -576,6 +657,10 @@ const F0_TIMEOUT_MS = 300_000;
 const MASTER_TIMEOUT_MS = 600_000;
 /** 沙哑度测量要跑几十次短音频推理，给足上限（离线工具，一次性）。 */
 const HOARSE_TIMEOUT_MS = 3_600_000;
+/** 调音台频谱 CQT 与伴奏移调都只读分轨、不跑模型；长音频按分钟计。 */
+const MIXER_TIMEOUT_MS = 300_000;
+/** 调音台「她的声音」试听：局部跑一次 RVC，片段最长 30 秒。 */
+const PHRASE_TIMEOUT_MS = 180_000;
 const TAIL_LINES = 40;
 
 interface Pending {
@@ -598,6 +683,9 @@ export class RvcEngine {
   private buf = '';
   /** 串行链：一次只让 worker 转一条。 */
   private tailChain: Promise<unknown> = Promise.resolve();
+  /** 最新优先的试听组：同 key 新请求会取消同组旧请求（排队的不再下发，在跑的提前拒绝并丢弃结果）。 */
+  private readonly latestSeq = new Map<string, number>();
+  private readonly latestWaiters = new Map<string, Set<() => void>>();
 
   constructor(private readonly opts: EngineOptions) {}
 
@@ -798,6 +886,40 @@ export class RvcEngine {
     };
   }
 
+  /** 调音台频谱矩阵（只读音频，不写文件）；连续切图层时只保留最新请求。 */
+  async mixerSpec(req: MixerSpecRequest): Promise<MixerSpecDone> {
+    const done = await this.run('mixerSpec', { path: req.path, maxFrames: req.maxFrames ?? 12000 }, MIXER_TIMEOUT_MS, 'mixerSpec');
+    const spec = done.spec;
+    if (!spec) throw new RvcError('infer', 'RVC 没有返回频谱数据');
+    return { ms: done.ms, ...spec };
+  }
+
+  /** 调音台伴奏移调：按半音移调 inst（叠加 back×backGain），写 WAV 缓存；只保留最新移调。 */
+  async mixerAccomp(req: MixerAccompRequest): Promise<MixerAccompDone> {
+    const done = await this.run('mixerAccomp', {
+      inst: req.inst, back: req.back ?? '', backGain: req.backGain ?? 0.4, shift: req.shift, output: req.output,
+    }, MIXER_TIMEOUT_MS, 'mixerAccomp');
+    return { ms: done.ms, sampleRate: done.sampleRate, durationSec: done.durationSec ?? 0, shift: req.shift };
+  }
+
+  /** 调音台「她的声音」试听：局部渲染一段到临时 WAV（不落会话）；只保留最新试听请求。 */
+  async mixerPhrase(req: MixerPhraseRequest): Promise<MixerPhraseDone> {
+    const done = await this.run('mixerPhrase', {
+      stem: req.stem, inst: req.inst ?? '', back: req.back ?? '', backGain: req.backGain ?? 0.4,
+      voice: req.voice ?? '', startSec: req.startSec, endSec: req.endSec, f0Curve: req.f0Curve ?? [],
+      pitch: req.pitch, indexRate: req.indexRate ?? 0.3, protect: req.protect ?? 0.33,
+      accShift: req.accShift ?? 0, vocOnly: req.vocOnly === true, output: req.output,
+      ...requestTogglePayload(req),
+    }, PHRASE_TIMEOUT_MS, 'mixerPhrase');
+    return {
+      ms: done.ms,
+      sampleRate: done.sampleRate,
+      durationSec: done.durationSec ?? 0,
+      startSec: done.startSec ?? req.startSec,
+      endSec: done.endSec ?? req.endSec,
+    };
+  }
+
   /** 母带：响度归一化 + 真峰值限幅，输出另存。 */
   async master(req: MasterRequest): Promise<MasterDone> {
     const done = await this.run('master', {
@@ -808,31 +930,96 @@ export class RvcEngine {
     return { ...done, loudness: done.loudness };
   }
 
-  private async run(op: 'convert' | 'separate' | 'cover' | 'reconvert' | 'remix' | 'vocalOnly' | 'encode' | 'convertRange' | 'restoreRange' | 'peaks' | 'f0' | 'master' | 'hoarse', payload: Record<string, unknown>, timeoutMs: number): Promise<ConvertDone> {
+  /** 新请求顶替同组旧请求：序号 +1，并调用旧请求的取消回调（排队未发的标记作废，在跑的提前拒绝并丢结果）。 */
+  private supersedeLatest(key: string): number {
+    const token = (this.latestSeq.get(key) ?? 0) + 1;
+    this.latestSeq.set(key, token);
+    const old = this.latestWaiters.get(key);
+    if (old) {
+      this.latestWaiters.delete(key);
+      for (const cancel of [...old]) cancel();
+    }
+    return token;
+  }
+
+  private async run(
+    op: 'convert' | 'separate' | 'cover' | 'reconvert' | 'remix' | 'vocalOnly' | 'encode' | 'convertRange'
+      | 'restoreRange' | 'peaks' | 'f0' | 'master' | 'hoarse' | 'mixerSpec' | 'mixerAccomp' | 'mixerPhrase',
+    payload: Record<string, unknown>,
+    timeoutMs: number,
+    latestKey?: string,
+  ): Promise<ConvertDone> {
     if (!this.ready()) throw new RvcError('unavailable', this.st.detail ?? 'RVC 引擎未就绪');
     const id = ++this.seq;
-    const run = () => new Promise<ConvertDone>((resolve, reject) => {
-      const child = this.child;
-      if (!child?.stdin?.writable) { reject(new RvcError('unavailable', 'RVC worker 已退出')); return; }
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new RvcError('infer', `RVC 推理超过 ${Math.round(timeoutMs / 1000)} 秒`));
-        void this.stop();
-      }, timeoutMs);
-      timer.unref();
-      this.pending.set(id, { resolve, reject, timer });
-      const line = JSON.stringify({ op, id, ...payload });
-      try {
-        child.stdin.write(`${line}\n`);
-      } catch (err) {
-        this.pending.delete(id);
-        clearTimeout(timer);
-        reject(new RvcError('infer', err instanceof Error ? err.message : String(err)));
+    const token = latestKey ? this.supersedeLatest(latestKey) : 0;
+    let startRequest = (): void => {};
+    const request = new Promise<ConvertDone>((resolve, reject) => {
+      let settled = false;
+      const cleanup = (): void => {
+        if (!latestKey) return;
+        const set = this.latestWaiters.get(latestKey);
+        set?.delete(cancel);
+        if (set && set.size === 0) this.latestWaiters.delete(latestKey);
+      };
+      const finish = (err: Error | null, value?: ConvertDone): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) reject(err);
+        else resolve(value!);
+      };
+      // 取消：排队中的不再下发；在跑的从 pending 摘掉（之后旧 id 的结果会被 onLine 丢弃），调用方立刻得到 cancelled。
+      const cancel = (): void => {
+        const pending = this.pending.get(id);
+        if (pending) {
+          this.pending.delete(id);
+          clearTimeout(pending.timer);
+        }
+        finish(new RvcError('cancelled', '已被更新的试听请求取代'));
+      };
+      if (latestKey) {
+        const set = this.latestWaiters.get(latestKey) ?? new Set<() => void>();
+        set.add(cancel);
+        this.latestWaiters.set(latestKey, set);
       }
+      startRequest = () => {
+        if (settled) return;
+        if (latestKey && this.latestSeq.get(latestKey) !== token) {
+          finish(new RvcError('cancelled', '已被更新的试听请求取代'));
+          return;
+        }
+        const child = this.child;
+        if (!child?.stdin?.writable) {
+          finish(new RvcError('unavailable', 'RVC worker 已退出'));
+          return;
+        }
+        const timer = setTimeout(() => {
+          if (this.pending.get(id)?.timer !== timer) return;
+          this.pending.delete(id);
+          void this.stop();
+          finish(new RvcError('infer', `RVC 推理超过 ${Math.round(timeoutMs / 1000)} 秒`));
+        }, timeoutMs);
+        timer.unref();
+        this.pending.set(id, {
+          timer,
+          resolve: (done) => finish(null, done),
+          reject: (err) => finish(err),
+        });
+        try {
+          child.stdin.write(`${JSON.stringify({ op, id, ...payload })}\n`);
+        } catch (err) {
+          this.pending.delete(id);
+          clearTimeout(timer);
+          finish(new RvcError('infer', err instanceof Error ? err.message : String(err)));
+        }
+      };
     });
-    const next = this.tailChain.then(run, run);
-    this.tailChain = next.catch(() => undefined);
-    return next;
+    const previous = this.tailChain;
+    this.tailChain = previous.then(() => {
+      startRequest();
+      return request.then(() => undefined, () => undefined);
+    }).catch(() => undefined);
+    return request;
   }
 
   private async launch(): Promise<void> {
@@ -914,8 +1101,21 @@ export class RvcEngine {
     const dirs = [dirname(this.opts.pythonPath)];
     // 与播放器/状态行一致：自装 ffmpeg 优先，再共享运行时，最后宿主 PATH。
     if (this.opts.ffmpegDir) dirs.push(this.opts.ffmpegDir);
-    if (this.opts.runtimeDir) dirs.push(join(this.opts.runtimeDir, 'runtime'));
-    return [...dirs, process.env.PATH ?? ''].join(';');
+    if (this.opts.runtimeDir) {
+      dirs.push(join(this.opts.runtimeDir, 'runtime'));
+      // onnxruntime-gpu 需要的 CUDA / cuDNN DLL 在共享运行时的 torch\lib 与 onnxruntime\capi 里；
+      // Python 3.8+ 扩展模块加载不再只看 PATH，worker 启动时还会用 os.add_dll_directory 挂一遍。
+      const site = join(this.opts.runtimeDir, 'runtime', 'Lib', 'site-packages');
+      dirs.push(join(site, 'torch', 'lib'));
+      dirs.push(join(site, 'onnxruntime', 'capi'));
+      dirs.push(join(this.opts.runtimeDir, 'runtime', 'Library', 'bin'));
+    }
+    const venvRoot = dirname(dirname(this.opts.pythonPath));
+    const venvSite = join(venvRoot, 'Lib', 'site-packages');
+    dirs.push(join(venvSite, 'torch', 'lib'));
+    dirs.push(join(venvSite, 'onnxruntime', 'capi'));
+    const present = dirs.filter((dir) => existsSync(dir));
+    return [...present, process.env.PATH ?? ''].join(';');
   }
 
   private onStdout(chunk: Buffer): void {
@@ -1010,8 +1210,11 @@ export class RvcEngine {
           backedUp: msg.backedUp === true,
           restored: msg.restored && typeof msg.restored === 'object' ? msg.restored as ConvertDone['restored'] : undefined,
           peaks: msg.peaks && typeof msg.peaks === 'object' ? msg.peaks as ConvertDone['peaks'] : undefined,
+          spec: msg.spec && typeof msg.spec === 'object' ? msg.spec as ConvertDone['spec'] : undefined,
           frames: typeof msg.frames === 'number' ? msg.frames : undefined,
           frameRate: typeof msg.frameRate === 'number' ? msg.frameRate : undefined,
+          startSec: typeof msg.startSec === 'number' ? msg.startSec : undefined,
+          endSec: typeof msg.endSec === 'number' ? msg.endSec : undefined,
           loudness: msg.loudness && typeof msg.loudness === 'object' ? msg.loudness as LoudnessReport : undefined,
         });
       } else {

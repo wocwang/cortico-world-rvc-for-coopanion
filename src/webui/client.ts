@@ -8,7 +8,7 @@
 import type { WebUiClientBundle, WebUiPanel, WebUiPanelContext, WebUi, Disposable } from 'cortico/web/shared/client-panel.ts';
 import { panelText } from './text.ts';
 import { mountMixer } from './mixer/panel.ts';
-import { mixerUrl } from './mixer/route.ts';
+import { isMixerHash, mixerSessionFromHash, mixerUrl } from './mixer/route.ts';
 import { abRange, abSeek, carryPosition } from './ab.ts';
 import { actionNeedsSource, coverAction, coverDirty, type CoverAction, type CoverParams } from './dirty.ts';
 import { pitchInputLocked, type PitchMode } from './pitch-mode.ts';
@@ -203,6 +203,7 @@ interface SessionSummary {
   outputs: number;
   source: { file: string; bytes: number; name?: string } | null;
   outputFiles: Array<{ format: string; path: string; bytes: number; at: string; kind?: 'cover' | 'clean' }>;
+  edited?: boolean;
 }
 interface SessionMix {
   vocalGainDb: number;
@@ -241,10 +242,11 @@ interface RefineSession {
     revertedAt?: string;
   }>;
   mix: SessionMix;
-  outputs: Array<{ format: string; path: string; at: string; kind?: 'cover' | 'clean' }>;
+  outputs: Array<{ format: string; path: string; at: string; kind?: 'cover' | 'clean'; pitch?: number }>;
   masters?: Array<{
     format: string; path: string; at: string; targetLufs: number;
     inputLufs: number; inputTruePeakDb: number; outputLufs: number; outputTruePeakDb: number;
+    pitch?: number;
   }>;
 }
 interface PeaksResp {
@@ -266,6 +268,7 @@ interface SessionOutputFile {
   bytes: number;
   targetLufs?: number;
   mediaKind?: 'cover' | 'clean';
+  pitch?: number;
 }
 /** 翻唱库列表：条目来自 World 的 `libraryState`，试听走 `libraryFile` 的 `$file`。 */
 interface LibraryEntryView {
@@ -419,6 +422,9 @@ interface VoiceRow {
   f0Max?: number | null;
   /** 自动定调表来源：实测缓存 / 内置兜底。 */
   hoarseSource?: 'measured' | 'fallback';
+  /** 后台体检状态：实测 / 兜底 / 体检中 / 失败（失败时用兜底）。 */
+  hoarseState?: 'measured' | 'fallback' | 'measuring' | 'failed';
+  hoarseError?: string;
 }
 
 /** 权重类型标签：360 bin 权重比上游默认的 256 bin 覆盖更高音域。 */
@@ -1076,9 +1082,17 @@ const convertPanel: WebUiPanel = {
 
 const coverPanel: WebUiPanel = {
   mount(ctx) {
+    // 调音台不占单独面板页签：宿主把带 `?mixer=<会话>` 的翻唱页挂到这里，直接呈现全屏调音台。
+    const mixerSession = mixerSessionFromHash(window.location.hash);
+    // 空选打开时 hash 是 `?mixer=`（参数存在、值为空），也必须挂调音台，否则会落回普通翻唱页。
+    if (isMixerHash(window.location.hash)) {
+      mountMixer(ctx, mixerSession);
+      return;
+    }
     const { ui } = ctx;
     const t = panelText(ctx.language);
     const msg = ui.msgline();
+    const rootHost: HTMLElement = ctx.root;
     let state: PanelState | null = null;
     /** 配置里的默认值只在第一次拿到状态时套用，之后保留用户本次的手动选择。 */
     let defaultsApplied = false;
@@ -1698,22 +1712,22 @@ const coverPanel: WebUiPanel = {
     const deleteBtn = ui.button(t.sessionDelete, { size: 'sm', onClick: () => void deleteCurrent() });
     const cleanupBtn = ui.button(t.sessionCleanup, { size: 'sm', onClick: () => void cleanup() });
     const mixerBtn = ui.button(t.mixerOpen, { variant: 'primary', size: 'sm', onClick: () => openMixer() });
-    mixerBtn.title = t.mixerOpenNeedSession;
+    mixerBtn.title = t.mixerOpenTitle;
     const refineActs = ui.actions();
-    refineActs.append(mixerBtn, deleteBtn, cleanupBtn);
+    refineActs.append(deleteBtn, cleanupBtn);
+    // 入口放在「结果编辑」卡片下方作为单独一行按钮，而不是混在卡片内部的会话操作里。
+    const mixerRow = ui.actions();
+    mixerRow.classList.add('rvc-mixer-row');
+    mixerRow.append(mixerBtn);
 
-    /** 在系统浏览器的新标签页打开全屏调音台（宿主 WebUI 的 mixer 面板路由）。 */
+    /** 在系统浏览器的新标签页打开全屏调音台（宿主 WebUI 根页的翻唱面板 + mixer 参数）。 */
     function openMixer(): void {
-      if (!selectedId) {
-        msg.textContent = t.mixerOpenNeedSession;
-        msg.classList.add('bad');
-        return;
-      }
+      // 每次打开调音台都默认空选：不带会话编号，进去后在左侧「最近翻唱」里选。
       // 必须在点击回调里同步调用 window.open，异步之后再开会触发弹窗拦截。
-      const opened = window.open(mixerUrl(window.location, selectedId), '_blank');
+      const opened = window.open(mixerUrl(window.location, ''), '_blank');
       if (!opened) {
-        msg.textContent = t.mixerOpenBlocked;
-        msg.classList.add('bad');
+        msg.textContent = /Electron|Coopanion/i.test(navigator.userAgent) ? t.mixerOpeningExternal : t.mixerOpenBlocked;
+        msg.classList.toggle('bad', !/Electron|Coopanion/i.test(navigator.userAgent));
         return;
       }
       try { opened.opener = null; } catch { /* 跨站策略可能不允许改 */ }
@@ -1888,11 +1902,13 @@ const coverPanel: WebUiPanel = {
     abAudioB.hidden = true;
     abSheet.body.append(abActs, abLine);
 
-    ctx.root.append(
+    // 翻唱页只保留：最近翻唱、基础翻唱、基础成品试听/下载、打开调音台入口、翻唱库。
+    // 结果编辑 / 波形选段 / 母带 / 段落 / A/B 试听已收进调音台，不再挂到翻唱页；
+    // 相关节点仍保留在内存里供既有逻辑引用，只是不显示。
+    rootHost.append(
       recentSheet.el, sheet, audio, resultLine, dlRow,
-      refineSheet.el, waveSheet.el, masterSheet.el, segmentSheet.el, abSheet.el,
-      librarySheet.el,
-      abAudioA, abAudioB, libraryAudio, biliAudio, msg,
+      mixerRow, librarySheet.el,
+      libraryAudio, biliAudio, msg,
     );
     ctx.own(disposable(() => {
       stopPreview();
@@ -2145,7 +2161,7 @@ const coverPanel: WebUiPanel = {
         const a = document.createElement('a');
         a.href = href;
         a.download = `${src.kind === 'master' ? 'master' : 'cover'}-${src.sessionId}.mp3`;
-        ctx.root.append(a);
+        rootHost.append(a);
         a.click();
         a.remove();
         ctx.timeout(() => URL.revokeObjectURL(href), 5000);
@@ -2542,15 +2558,17 @@ const coverPanel: WebUiPanel = {
         const acts = ui.actions();
         // 「打开文件夹」：直接在资源管理器里打开这个会话目录（原声、分轨、成品都在里面）。
         let rowOpenLine: HTMLElement | null = null;
+        const resumeBtn = ui.button(t.recentResume, {
+          size: 'sm',
+          onClick: () => {
+            chooseSession(s.id);
+            // 「继续编辑」直接在新标签页打开该会话的全屏调音台（带着会话号，打开即选中对应会话）。
+            window.open(mixerUrl(window.location, s.id), '_blank');
+          },
+        });
+        resumeBtn.title = t.recentResumeTitle;
         acts.append(
-          ui.button(t.recentResume, {
-            size: 'sm',
-            onClick: () => {
-              chooseSession(s.id);
-              // 「继续编辑」是从底部列表回到顶部主表单，保留跳转；会话下拉仍保持当前滚动位置。
-              sheet.scrollIntoView({ behavior: 'smooth', block: 'start' });
-            },
-          }),
+          resumeBtn,
           ui.button(t.recentExport, { size: 'sm', onClick: () => toggleExport(row, s) }),
           ui.button(t.librarySave, { size: 'sm', onClick: () => toggleLibrary(row, s) }),
           ui.button(t.recentRowOpen, {
@@ -3166,7 +3184,7 @@ const coverPanel: WebUiPanel = {
       masterBtn.disabled = busy || !session || !session.outputs.length;
       deleteBtn.disabled = busy || !session;
       cleanupBtn.disabled = busy;
-      mixerBtn.disabled = !session;
+      mixerBtn.disabled = false;
       if (!selectedId) {
         pitchData = null;
         pitchKey = '';
@@ -5150,6 +5168,10 @@ const voicesPanel: WebUiPanel = {
     const fIndex = ui.input({});
     fIndex.type = 'file';
     fIndex.accept = '.index';
+    const fHoarse = ui.input({});
+    fHoarse.type = 'file';
+    fHoarse.accept = '.json,application/json';
+    fHoarse.title = t.voiceTableHint;
     const saveBtn = ui.button(t.saveVoice, { variant: 'primary', size: 'sm', onClick: () => void save() });
     const cancelBtn = ui.button(t.cancelAdd, { size: 'sm', onClick: () => closeForm() });
     const formActs = ui.actions();
@@ -5159,6 +5181,7 @@ const voicesPanel: WebUiPanel = {
       ui.field(t.voiceName, fName),
       ui.field(t.pthFile, fPth),
       ui.field(t.indexFile, fIndex),
+      ui.field(t.voiceHoarseFile, fHoarse),
       formActs,
     );
 
@@ -5169,6 +5192,7 @@ const voicesPanel: WebUiPanel = {
       fName.value = '';
       fPth.value = '';
       fIndex.value = '';
+      fHoarse.value = '';
       form.hidden = false;
       addBtn.hidden = true;
       msg.textContent = '';
@@ -5180,6 +5204,7 @@ const voicesPanel: WebUiPanel = {
       addBtn.hidden = false;
       fPth.value = '';
       fIndex.value = '';
+      fHoarse.value = '';
       msg.textContent = '';
       msg.classList.remove('bad');
     }
@@ -5233,7 +5258,13 @@ const voicesPanel: WebUiPanel = {
             msg.textContent = `${index.name} ${Math.round((done / total) * 100)}%`;
           });
         }
-        const res = await ctx.invoke<ImportResp>('finishVoice', [name, uploadId, index ? uploadId : '']);
+        const hoarse = fHoarse.files?.[0];
+        let hoarseB64 = '';
+        if (hoarse) {
+          if (hoarse.size > 512 * 1024) throw new Error(t.voiceHoarseTooBig);
+          hoarseB64 = toBase64(new Uint8Array(await hoarse.arrayBuffer()));
+        }
+        const res = await ctx.invoke<ImportResp>('finishVoice', [name, uploadId, index ? uploadId : '', hoarseB64]);
         if (res.error) throw new Error(res.error);
         ui.toast(t.importOk(res.name ?? name));
         closeForm();
@@ -5278,6 +5309,18 @@ const voicesPanel: WebUiPanel = {
       }
     }
 
+    async function check(name: string): Promise<void> {
+      try {
+        const res = await ctx.invoke<ImportResp & { state?: string }>('hoarseCheck', [name]);
+        if (res.error) throw new Error(res.error);
+        msg.classList.remove('bad');
+        await load();
+      } catch (err) {
+        msg.textContent = errText(err);
+        msg.classList.add('bad');
+      }
+    }
+
     function render(): void {
       list.textContent = '';
       if (!voices.length) { list.append(ui.h('div', 'rvc-detail', t.noVoiceHint)); return; }
@@ -5288,8 +5331,18 @@ const voicesPanel: WebUiPanel = {
         const binText = v.bin
           ? `${t.binLabel} ${v.bin} bin${v.f0Max ? ` · ≤${Math.round(v.f0Max)} Hz` : ''}`
           : t.binUnknown;
-        const tableText = `${t.voicesTable}：${v.hoarseSource === 'measured' ? t.voicesTableMeasured : t.voicesTableFallback}`;
+        const tableText = `${t.voicesTable}：${
+          v.hoarseState === 'measuring'
+            ? t.voicesTableMeasuring
+            : v.hoarseState === 'failed'
+              ? t.voicesTableFailed
+              : v.hoarseSource === 'measured' ? t.voicesTableMeasured : t.voicesTableFallback
+        }`;
         line.detail.textContent = [binText, tableText, ui.fmt.bytes(v.bytes), v.index ? t.indexHas(ui.fmt.bytes(v.index)) : t.indexNone].join(' · ');
+        if (v.hoarseError) line.detail.title = v.hoarseError;
+        if (v.hoarseSource !== 'measured' && v.hoarseState !== 'measuring') {
+          line.acts.append(ui.button(t.voiceCheck, { size: 'sm', onClick: () => void check(v.name) }));
+        }
         if (!using) line.acts.append(ui.button(t.setDefault, { size: 'sm', onClick: () => void useVoice(v.name) }));
         line.acts.append(ui.button(armedDelete === v.name ? t.confirmDelete : t.deleteVoice, {
           size: 'sm',
@@ -5315,17 +5368,12 @@ const voicesPanel: WebUiPanel = {
   },
 };
 
-const mixerPanel: WebUiPanel = {
-  mount(ctx) { mountMixer(ctx); },
-};
-
 const bundle: WebUiClientBundle = {
   panels: {
     cover: coverPanel,
     convert: convertPanel,
     voices: voicesPanel,
     service: servicePanel,
-    mixer: mixerPanel,
   },
 };
 export default bundle;

@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  HOARSE_DEFAULT, HOARSE_FROM, HOARSE_LEN, backingShift, chooseKey, readHoarseTable, tableFromCounts, writeHoarseTable,
+  HOARSE_DEFAULT, HOARSE_FROM, HOARSE_LEN, backingShift, chooseKey, importHoarseTable, parseHoarseImport, readHoarseTable, tableFromCounts, writeHoarseTable,
 } from '../src/hoarse.ts';
 
 const dirs: string[] = [];
@@ -101,5 +101,45 @@ describe('沙哑度表缓存', () => {
     const stale = readHoarseTable(data, 'demo', voices);
     expect(stale.source).toBe('default');
     expect(stale.table).toEqual([...HOARSE_DEFAULT]);
+  });
+
+  it('导入沙哑度表：接受完整缓存格式、{table} 与纯数组，拒绝训练 config.json 和无效数值', () => {
+    const table = new Array<number>(HOARSE_LEN).fill(0.25);
+    table[3] = 0.5;
+    const full = parseHoarseImport(JSON.stringify({
+      version: 1, from: 42, voice: 'old', table, samples: new Array(HOARSE_LEN).fill(10), measuredAt: '2026-01-01T00:00:00.000Z',
+    }));
+    expect(full.table).toEqual(table);
+    expect(full.voice).toBe('old');
+    expect(full.samples).toHaveLength(HOARSE_LEN);
+    expect(full.measuredAt).toBe('2026-01-01T00:00:00.000Z');
+    expect(parseHoarseImport(JSON.stringify({ table })).table).toEqual(table);
+    expect(parseHoarseImport(JSON.stringify(table)).table).toEqual(table);
+
+    const training = JSON.stringify({ data: { sampling_rate: 40000, f0: true }, model: { inter_channels: 192 } });
+    expect(() => parseHoarseImport(training)).toThrow('不是沙哑度表');
+    expect(() => parseHoarseImport('not json')).toThrow('不是合法的 JSON');
+    expect(() => parseHoarseImport(JSON.stringify(table.slice(0, 10)))).toThrow('不是沙哑度表');
+    expect(() => parseHoarseImport(JSON.stringify({ table: table.map(() => 2) }))).toThrow('0 到 1');
+    expect(() => parseHoarseImport(JSON.stringify({ version: 2, table }))).toThrow('版本不支持');
+  });
+
+  it('导入的沙哑度表按当前权重指纹落盘，保留原始测量时间并标记来源', () => {
+    const data = tempDir();
+    const voices = join(data, 'voices');
+    mkdirSync(voices, { recursive: true });
+    writeFileSync(join(voices, 'imported.pth'), 'demo');
+    const table = new Array<number>(HOARSE_LEN).fill(0.4);
+    importHoarseTable(data, 'imported', voices, JSON.stringify({
+      version: 1, from: 42, voice: 'other-machine', table, measuredAt: '2026-02-03T04:05:06.000Z',
+    }));
+    const read = readHoarseTable(data, 'imported', voices);
+    expect(read.source).toBe('cache');
+    expect(read.table).toEqual(table);
+    expect(read.measuredAt).toBe('2026-02-03T04:05:06.000Z');
+    const raw = JSON.parse(readFileSync(join(data, 'hoarse', 'imported.json'), 'utf8')) as { voice: string; source: string; voiceFile: string };
+    expect(raw.voice).toBe('imported');
+    expect(raw.voiceFile).toBe('imported.pth');
+    expect(raw.source).toBe('imported:other-machine');
   });
 });

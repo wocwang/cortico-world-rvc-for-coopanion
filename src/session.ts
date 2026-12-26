@@ -6,9 +6,10 @@
  * `session.json` 一律原子写（先 `.tmp` 再替换），避免面板读到半截 JSON。
  */
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveChunkMode, type RvcChunkMode, type RvcClipMode } from './config.ts';
+import { replaceFileSync } from './fs-retry.ts';
 
 export const SESSION_VERSION = 1;
 /** `<yyyyMMdd-HHmmss>-<4hex>`；也用于挡住 `../` 之类的路径穿越。 */
@@ -31,6 +32,8 @@ export interface SessionMix {
   backGain?: number;
   /** 首次翻唱实际用的去混响强度（dry/wet 的 wet 比例）；旧会话或没去混响时没有。 */
   dereverbStrength?: number;
+  /** 手动指定的伴奏移调（半音，-12..12）；缺省表示自动跟整首变调（backingShift）。 */
+  accShift?: number;
 }
 
 export interface SessionOutput {
@@ -39,6 +42,10 @@ export interface SessionOutput {
   at: string;
   /** 清唱（只有人声）或带 BGM 的翻唱；旧会话没有该字段，按翻唱处理。 */
   kind?: 'cover' | 'clean';
+  /** 生成本成品时实际用的变调（半音）；旧版本生成的旧成品没有该字段。 */
+  pitch?: number;
+  /** 生成本成品时实际混进去的伴奏移调（半音，相对会话伴奏分轨）；旧版本生成的旧成品没有该字段。 */
+  accShift?: number;
 }
 
 /** 一次母带导出：只追加，绝不覆盖上一版混音。 */
@@ -54,6 +61,8 @@ export interface SessionMaster {
   outputTruePeakDb: number;
   gainDb: number;
   limitedDb: number;
+  /** 母带源成品的变调（半音）；旧版本没记录。 */
+  pitch?: number;
 }
 
 export interface SegmentParams {
@@ -156,6 +165,8 @@ export interface RefineSession {
   segments: RefineSegment[];
   mix: SessionMix;
   outputs: SessionOutput[];
+  /** 当前成品（重跑/重混/选段重跑覆盖这条）的 `outputs[].path`；旧会话没有该字段，按最新一条成品处理。 */
+  workingOutput?: string;
   /** 母带导出历史；旧会话没有这个字段，读取时按空数组处理。 */
   masters?: SessionMaster[];
 }
@@ -190,6 +201,8 @@ export interface SessionSummary {
   source: SessionSourceSummary | null;
   /** 成品逐文件体积；文件被删时 bytes 为 0。 */
   outputFiles: SessionFileSummary[];
+  /** 这个会话是否保存过音高编辑（out/f0-ops.json 或 out/f0-edit.csv 存在）。 */
+  edited: boolean;
 }
 
 export interface GcOptions {
@@ -248,12 +261,8 @@ export function writeSession(dataDir: string, id: string, data: RefineSession): 
   const target = join(dir, 'session.json');
   const tmp = `${target}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  try {
-    renameSync(tmp, target);
-  } catch {
-    rmSync(target, { force: true });
-    renameSync(tmp, target);
-  }
+  // 目标被短暂占用时短重试并给出可读提示（见 fs-retry.ts）。
+  replaceFileSync(tmp, target);
 }
 
 /** 按最近修改倒序；读不懂的目录直接跳过，不影响其它会话。 */
@@ -270,15 +279,18 @@ export function listSessions(dataDir: string): SessionSummary[] {
     if (!SESSION_ID_RE.test(id)) continue;
     const s = readSession(dataDir, id);
     if (!s) continue;
+    const dir = join(root, id);
+    const edited = existsSync(join(dir, 'out', 'f0-ops.json')) || existsSync(join(dir, 'out', 'f0-edit.csv'));
     out.push({
       id: s.id,
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
-      bytes: dirBytes(join(root, id)),
+      bytes: dirBytes(dir),
       durationSec: s.source.durationSec,
       voice: s.engine.voice,
       outputs: s.outputs.length,
-      source: sourceSummary(join(root, id), s),
+      source: sourceSummary(dir, s),
+      edited,
       outputFiles: s.outputs.map((item) => ({
         format: item.format,
         path: item.path,
